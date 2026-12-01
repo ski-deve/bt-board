@@ -5,18 +5,22 @@
 
 실행하면 site/ 폴더에 파일을 만듭니다.
   site/data.json   : 보안뉴스 / 취급 솔루션 영향 취약점 / 신규 고위험 CVE / Cisco 권고 / KISA 보안공지 /
-                     국내 보안행사 / 부산·서울 날씨 / 통계
+                     국내 보안행사 / 부산·서울 날씨 / 사이버위기 경보 단계 / 통계
   site/index.html  : 1080x1920 세로 전광판 화면 (data.json 을 60초마다 다시 읽음)
 
 패널 구성
+  - 상태 바 : KISA 보호나라의 '사이버위기 경보 단계'(관심·주의·경계·심각) + 최근 2일 신규 고위험(CVSS 8.0+) 건수
+      경보 단계는 보호나라 '경보단계' 게시판의 최신 공지 제목(예: '관심' → '주의' 상향 조정)에서 현재 단계를 읽습니다.
+      읽지 못하면 마지막으로 확인한 단계를 유지하고 '확인 필요'로 표시합니다 (틀린 단계를 단정하지 않음).
+  - 오늘의 보안뉴스 : 최신 20건 (4건씩 5페이지)
   - 취급 솔루션 영향 취약점 : 우리가 취급하는 솔루션 자체(Cisco 등)와 관련 SW(nginx, Java, DB, 방화벽·VPN 등)의 취약점
       출처: CISA 악용 목록(KEV, 최근 30일) + NVD 제품 키워드 검색(최근 21일, 7.0 이상) + Cisco PSIRT
   - 신규 고위험 CVE : NVD CVSS 8.0 이상 최신 20건 (위 패널에 해당하는 취급 솔루션·관련 SW 건은 제외)
   - 국내 보안행사 : events.json 직접 등록 + 벡스코 + 기관 게시판 (신청기간·행사일이 지난 항목은 자동 제외)
 
 실행 시간을 줄이기 위한 방식
-  - 뉴스·KISA·행사·날씨·NVD 를 동시에 수집합니다.
-  - 오래 걸리는 항목(행사 사이트 수집, NVD 제품 키워드 조회, Critical 건수 집계)은 일정 시간 동안 이전 결과를 재사용합니다.
+  - 뉴스·KISA·경보·행사·날씨·NVD 를 동시에 수집합니다.
+  - 오래 걸리는 항목(행사 사이트 수집, NVD 제품 키워드 조회, 최근 2일 고위험 건수 집계)은 일정 시간 동안 이전 결과를 재사용합니다.
   - NVD API 키(무료)를 저장소 Secret 'NVD_API_KEY' 로 등록하면 NVD 조회 대기가 크게 줄어듭니다 (선택).
 
 events.json 예시 (저장소 최상위, 없어도 동작)
@@ -48,6 +52,7 @@ NEWS_FEEDS = [
     ("보안뉴스", "https://www.boannews.com/rss/allArticle.xml"),
     ("데일리시큐", "https://www.dailysecu.com/rss/allArticle.xml"),
 ]
+NEWS_KEEP = 20                # 화면에 보여줄 뉴스 건수 (4건씩 5페이지)
 # 제목에 있으면 뉴스에서 제외 (경조사·인사 기사)
 EXCLUDE_NEWS = ["화촉", "부고", "부음", "별세", "타계", "빈소", "조문", "결혼", "[인사]", "[동정]"]
 
@@ -61,6 +66,15 @@ CITIES = [
     ("서울", 37.5665, 126.9780),
 ]
 
+# ----- 사이버위기 경보 단계 (KISA 보호나라) -----
+# '경보단계' 게시판 목록. 앞에서부터 시도하고, 공지 제목에서 'A → B' 형태를 찾아 최신 공지의 B 를 현재 단계로 봅니다.
+ALERT_BOARDS = [
+    "https://www.boho.or.kr/kr/bbs/list.do?bbsId=B0000342&menuNo=205024",
+    "https://www.krcert.or.kr/kr/bbs/list.do?bbsId=B0000342&menuNo=205024",
+]
+ALERT_HOME = "https://www.boho.or.kr/"       # 게시판 수집 실패 시 진단 로그용 (화면 값으로는 쓰지 않음)
+ALERT_VIEW = "/kr/bbs/view.do?bbsId=B0000342&menuNo=205024&nttId="
+
 # KISA 보안취약점 정보포털 보안공지 (https://knvd.krcert.or.kr/info/vuln/notice)
 KISA_DOMAIN = "https://knvd.krcert.or.kr"
 KISA_PAGE = "https://knvd.krcert.or.kr/info/vuln/notice"
@@ -71,11 +85,10 @@ KISA_RSS = [
 KISA_MAX = 12
 
 # ----- NVD 신규 고위험 CVE -----
-NVD_MIN = 8.0                 # 이 점수 이상만 표시
+NVD_MIN = 8.0                 # 이 점수 이상만 표시 (상태 바 건수도 같은 기준)
 NVD_MAX = 20                  # 최신순 최대 건수
 NVD_WINDOWS = (6, 24, 48)     # 최근 몇 시간 분량부터 조회할지 (20건이 모이면 멈춤)
-CRIT_MIN = 9.0                # 상태 바 'Critical' 기준
-CRIT_INTERVAL = 2 * 3600      # Critical 건수는 이 간격으로만 새로 집계 (48시간 전체 조회가 무거움)
+HI_INTERVAL = 2 * 3600        # 최근 2일 고위험 건수는 이 간격으로만 새로 집계 (48시간 전체 조회가 무거움)
 
 # ----- 취급 솔루션 영향 취약점 -----
 KEV_DAYS = 30                 # CISA 악용 목록: 최근 며칠
@@ -91,13 +104,6 @@ REL_KEYWORDS = ["genians", "axgate", "netand", "nginx", "openjdk", "apache tomca
 
 NVD_API_KEY = os.environ.get("NVD_API_KEY", "").strip()
 NVD_GAP = 0.8 if NVD_API_KEY else 6.5     # NVD 호출 간 최소 간격(초): 키 없으면 30초에 5회 제한
-
-# 위협 수준 (자체 산정 기준이며 국가 공식 경보 단계와 무관합니다)
-#   점수 = 신규 악용(최근 2일, 최대 6) + Critical 9.0+ 건수 구간(20건 이상 1, 50건 이상 2, 100건 이상 3)
-#          + 취급 솔루션 영향 중 실제 악용 확인 건(7일, 건당 3점, 최대 6) + Cisco 치명·높음 권고(3점)
-THREAT_MID = 5     # 이 점수 이상이면 "주의"
-THREAT_HIGH = 10   # 이 점수 이상이면 "경계"
-CRIT_STEPS = ((100, 3), (50, 2), (20, 1))
 
 # 자동 넘김 간격(초). 0 이면 끔 (기본: 버튼·드래그로 수동 넘김)
 AUTO = {"news": 0, "impact": 0, "nvd": 0, "psirt": 0, "kisa": 0, "events": 0, "wx": 0}
@@ -217,6 +223,11 @@ def fetch_html(url, domain, timeout=10, tries=1):
             if i + 1 < tries:
                 time.sleep(1.5)
     raise last
+
+
+def host_of(url):
+    p = urllib.parse.urlparse(url)
+    return p.scheme + "://" + p.netloc
 
 
 def to_epoch(s):
@@ -420,9 +431,7 @@ def fetch_news():
         seen.add(key)
         it.pop("desc", None)
         uniq.append(it)
-    cutoff = time.time() - 48 * 3600
-    recent = [x for x in uniq if x["ts"] >= cutoff]
-    return (recent if len(recent) >= 12 else uniq)[:30]
+    return uniq[:NEWS_KEEP]
 
 
 def fetch_psirt():
@@ -437,6 +446,76 @@ def load_kev():
         if _KEV_CACHE is None:
             _KEV_CACHE = json.loads(http_get(KEV_URL, 40).decode("utf-8"))
     return _KEV_CACHE
+
+
+# ----------------------------- 수집: 사이버위기 경보 단계 (KISA 보호나라) -----------------------------
+A_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.S | re.I)
+HREF_RE = re.compile(r"href\s*=\s*[\"']([^\"']+)[\"']", re.I)
+DATE_RE = re.compile(r"(20\d\d)[.\-/]\s?(\d{1,2})[.\-/]\s?(\d{1,2})")
+
+_LV = "(관심|주의|경계|심각)"
+# 예: 사이버위기 경보 단계 '관심' → '주의' 상향 조정
+ALERT_RE = re.compile(r"[‘’'\"“”`]?\s*" + _LV + r"\s*[‘’'\"“”`]?\s*(?:→|->|⇒|에서)\s*[‘’'\"“”`]?\s*" + _LV)
+
+
+def parse_alert_board(page, base_url):
+    """경보단계 게시판 목록에서 'A → B' 형태의 공지를 모두 찾음"""
+    cands = []
+    for m in A_RE.finditer(page):
+        title = clean(m.group(2))
+        if "경보" not in title:
+            continue
+        am = ALERT_RE.search(title)
+        if not am:
+            continue
+        hm = HREF_RE.search(m.group(1))
+        href = html.unescape(hm.group(1)).strip() if hm else ""
+        link = base_url
+        if href and not href.lower().startswith(("javascript", "#")):
+            link = urllib.parse.urljoin(base_url, href)
+        elif href.lower().startswith("javascript"):
+            idm = re.search(r"(\d{4,7})", href)
+            if idm:
+                link = host_of(base_url) + ALERT_VIEW + idm.group(1)
+        date = ""
+        dm = DATE_RE.search(page[m.end(): m.end() + 400])
+        if dm:
+            date = "%s-%02d-%02d" % (dm.group(1), int(dm.group(2)), int(dm.group(3)))
+        cands.append({"i": len(cands), "from": am.group(1), "level": am.group(2), "title": title,
+                      "date": date, "link": link})
+    return cands
+
+
+def fetch_alert(prev):
+    """현재 사이버위기 경보 단계. 못 읽으면 마지막으로 확인한 값을 유지(ok=False)하고, 없으면 단계를 비워 둠"""
+    old = prev.get("alert") or {}
+    for url in ALERT_BOARDS:
+        try:
+            page = fetch_html(url, host_of(url), 12, 2)
+            cands = parse_alert_board(page, url)
+            print("[진단] 경보단계", url, "/ 페이지", len(page), "자 / 경보 공지 후보", len(cands), "건")
+            for c in cands[:3]:
+                print("    -", c["date"] or "(날짜 없음)", c["title"])
+            if not cands:
+                continue
+            dated = [c for c in cands if c["date"]]
+            best = max(dated, key=lambda c: (c["date"], -c["i"])) if dated else cands[0]
+            print("[성공] 경보단계:", best["level"], "(" + best["date"] + " 공지:", best["title"] + ")")
+            return {"level": best["level"], "from": best["from"], "title": best["title"], "date": best["date"],
+                    "link": best["link"], "checked": int(time.time()), "ok": True}
+        except Exception as e:
+            print("[실패] 경보단계", url, e)
+    # 게시판에서 못 읽은 경우: 메인 화면 구조를 진단용으로만 기록 (화면 값으로는 쓰지 않음)
+    try:
+        home = clean(fetch_html(ALERT_HOME, host_of(ALERT_HOME), 10, 1))
+        i = home.find("경보")
+        print("[진단] 보호나라 메인", len(home), "자 / '경보' 포함:", i >= 0,
+              ("/ 주변: " + home[max(0, i - 20): i + 80]) if i >= 0 else "")
+    except Exception as e:
+        print("[진단] 보호나라 메인 접속 실패", e)
+    out = dict(old)
+    out["ok"] = False
+    return out
 
 
 # ----------------------------- 수집: NVD (신규 고위험 + 제품 키워드) -----------------------------
@@ -511,6 +590,22 @@ def nvd_window(hours, per_page=2000):
             "resultsPerPage": per_page}
 
 
+def nvd_pull(hours, max_pages=4):
+    """최근 hours 시간 공개분 전체를 페이지를 넘겨 가며 받음 (한 번에 최대 2000건이라 건수 집계가 잘리지 않게)"""
+    base = nvd_window(hours)          # 조회 구간은 한 번만 정해서 모든 페이지에 동일하게 사용
+    pool, idx, total = [], 0, 0
+    for _ in range(max_pages):
+        p = dict(base)
+        p["startIndex"] = idx
+        data = nvd_get(p, 150)
+        pool += parse_nvd(data)
+        total = int(data.get("totalResults", 0) or 0)
+        idx += int(data.get("resultsPerPage", 2000) or 2000)
+        if idx >= total:
+            break
+    return pool, total
+
+
 def pick_new(pool):
     """신규 고위험 CVE: 점수 기준 이상, 취급 솔루션·관련 SW 건은 제외(영향 패널에서 보여줌), 최신순"""
     good = [x for x in pool if x["score"] >= NVD_MIN and not x["tag"]]
@@ -520,30 +615,31 @@ def pick_new(pool):
 
 def fetch_nvd_list(prev):
     pst = prev.get("stats") or {}
-    crit2 = int(pst.get("crit2", 0) or 0)
-    crit_ts = int(pst.get("crit_ts", 0) or 0)
+    hi2 = int(pst.get("hi2", 0) or 0)
+    hi_ts = int(pst.get("hi_ts", 0) or 0)
     pool = None
-    if time.time() - crit_ts > CRIT_INTERVAL:
-        # 48시간 전체를 받아 Critical 건수를 새로 집계 (무거워서 일정 간격으로만 수행)
+    if time.time() - hi_ts > HI_INTERVAL:
+        # 48시간 전체를 받아 CVSS 8.0 이상 건수를 새로 집계 (무거워서 일정 간격으로만 수행)
         try:
-            pool = parse_nvd(nvd_get(nvd_window(48), 150))
-            crit2 = sum(1 for x in pool if x["score"] >= CRIT_MIN)
-            crit_ts = int(time.time())
-            print("NVD: 48시간 전체", len(pool), "건 / CVSS", CRIT_MIN, "이상", crit2, "건")
+            pool, total = nvd_pull(48)
+            hi2 = sum(1 for x in pool if x["score"] >= NVD_MIN)
+            hi_ts = int(time.time())
+            print("NVD: 48시간 전체", total, "건 중", len(pool), "건 수신 / CVSS", NVD_MIN, "이상", hi2, "건")
         except Exception as e:
             print("[실패] NVD 48시간 조회", e)
             pool = None
     if pool is None:
         good = []
         for h in NVD_WINDOWS:
-            pool = parse_nvd(nvd_get(nvd_window(h), 120))
+            data = nvd_get(nvd_window(h), 120)
+            pool = parse_nvd(data)
             good = pick_new(pool)
             print("NVD: 최근", h, "시간", len(pool), "건 중 기준 통과", len(good), "건")
             if len(good) >= NVD_MAX:
                 break
     else:
         good = pick_new(pool)
-    return {"nvd": good, "crit2": crit2, "crit_ts": crit_ts}
+    return {"nvd": good, "hi2": hi2, "hi_ts": hi_ts}
 
 
 def fetch_nvd_related(prev):
@@ -579,7 +675,7 @@ def fetch_nvd_related(prev):
 
 
 def job_nvd(prev):
-    out = {"nvd": None, "crit2": None, "crit_ts": None, "rel": None, "rel_ts": 0}
+    out = {"nvd": None, "hi2": None, "hi_ts": None, "rel": None, "rel_ts": 0}
     try:
         out.update(fetch_nvd_list(prev))
     except Exception as e:
@@ -651,11 +747,6 @@ def build_impact(psirt, nvd_rel):
 
 
 # ----------------------------- 수집: KISA 보안공지 -----------------------------
-A_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.S | re.I)
-HREF_RE = re.compile(r"href\s*=\s*[\"']([^\"']+)[\"']", re.I)
-DATE_RE = re.compile(r"(20\d\d)[.\-/]\s?(\d{1,2})[.\-/]\s?(\d{1,2})")
-
-
 def scrape_kisa():
     """RSS 가 안 될 때: 보안공지 목록 페이지에서 상세 링크를 직접 찾음"""
     page = fetch_html(KISA_PAGE, KISA_DOMAIN, 20)
@@ -852,6 +943,7 @@ def scrape_site(site):
     page = fetch_html(site["url"], site["domain"], 10)
     today = dt.datetime.now(KST).date()
     out, seen = [], set()
+    n_a = n_p = n_t = 0          # 진단용: 전체 링크 / 게시글형 링크 / 필터 통과
     for m in A_RE.finditer(page):
         hm = HREF_RE.search(m.group(1))
         if not hm:
@@ -859,15 +951,20 @@ def scrape_site(site):
         href = html.unescape(hm.group(1)).strip()
         if not href or href.lower().startswith(("javascript", "#", "mailto")):
             continue
+        n_a += 1
         if site["require_param"] not in href:
             continue
+        n_p += 1
         title = clean(m.group(2))
         if not is_target_title(title, href):
             continue
+        n_t += 1
         key = re.sub(r"\W", "", title)[:30]
         if key in seen:
             continue
         seen.add(key)
+        if len(out) >= 5:
+            continue
         posted = ""
         dm = DATE_RE.search(page[m.end(): m.end() + 500])
         if dm:
@@ -877,8 +974,7 @@ def scrape_site(site):
                     "sec": is_sec(title), "title": title,
                     "link": urllib.parse.urljoin(site["url"], href), "posted": posted,
                     "apply_end": te.isoformat() if te else ""})
-        if len(out) >= 5:
-            break
+    print("[진단]", site["name"], "/ 페이지", len(page), "자 / 링크", n_a, "/ 게시글형", n_p, "/ 필터 통과", n_t)
     for it in out:
         try:
             read_detail(it, site, today)
@@ -1026,34 +1122,6 @@ def fetch_weather():
     return {"cities": cities}
 
 
-# ----------------------------- 통계 (위협 수준) -----------------------------
-def build_stats(psirt, impact, crit2, crit_ts):
-    kev = _KEV_CACHE
-    if not kev:
-        raise RuntimeError("KEV 데이터 없음")
-    # CISA 등재일은 미국 기준이라 UTC 날짜를 기준으로 계산
-    anchor = dt.datetime.now(dt.timezone.utc).date()
-    s1 = (anchor - dt.timedelta(days=1)).isoformat()
-    new2 = sum(1 for v in kev.get("vulnerabilities", []) if v.get("dateAdded", "") >= s1)
-
-    now = time.time()
-    imp7 = [x for x in impact if x.get("ts", 0) >= now - 7 * 86400]
-    imp7.sort(key=lambda x: (not x.get("exploited"), -x.get("ts", 0)))
-    exp7 = sum(1 for x in imp7 if x.get("exploited"))
-    ids = [(x.get("cve") or x.get("label", "")) for x in imp7][:2]
-
-    psirt_hi = any(p.get("sev") in ("치명", "높음") and now - p.get("ts", 0) <= 86400 for p in (psirt or []))
-    crit_pts = 0
-    for limit, pts in CRIT_STEPS:
-        if crit2 >= limit:
-            crit_pts = pts
-            break
-    score = min(new2, 6) + crit_pts + 3 * min(exp7, 2) + (3 if psirt_hi else 0)
-    level = "경계" if score >= THREAT_HIGH else ("주의" if score >= THREAT_MID else "안정")
-    return {"new2": new2, "crit2": crit2, "crit_ts": crit_ts, "imp7": len(imp7), "imp_ids": ids,
-            "score": score, "level": level}
-
-
 # ----------------------------- 실행 -----------------------------
 def load_prev():
     """수집 실패 시 직전 data.json 을 재사용 (배포된 Pages 에서 가져옴)"""
@@ -1083,11 +1151,12 @@ def main():
         data["errors"].append("kev")
 
     res = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
         futs = {
             "news": ex.submit(fetch_news),
             "psirt": ex.submit(fetch_psirt),
             "kisa": ex.submit(fetch_kisa),
+            "alert": ex.submit(fetch_alert, prev),
             "events": ex.submit(fetch_events, prev),
             "weather": ex.submit(fetch_weather),
             "nvd": ex.submit(job_nvd, prev),
@@ -1104,6 +1173,11 @@ def main():
     for key, empty in (("news", []), ("psirt", []), ("kisa", []), ("weather", {})):
         data[key] = res[key] if res.get(key) is not None else prev.get(key, empty)
 
+    # 사이버위기 경보 단계: 못 읽으면 마지막 값 유지 + 화면에 '확인 필요' 표시
+    data["alert"] = res["alert"] if res.get("alert") is not None else dict(prev.get("alert") or {}, ok=False)
+    if not data["alert"].get("ok"):
+        data["errors"].append("alert")
+
     if res.get("events") is not None:
         data["events"], data["ev_cache"], data["ev_log"] = res["events"]
     else:
@@ -1112,11 +1186,11 @@ def main():
         data["ev_log"] = prev.get("ev_log", [])
 
     pst = prev.get("stats") or {}
-    crit2, crit_ts = int(pst.get("crit2", 0) or 0), int(pst.get("crit_ts", 0) or 0)
+    hi2, hi_ts = int(pst.get("hi2", 0) or 0), int(pst.get("hi_ts", 0) or 0)
     nres = res.get("nvd") or {}
     if nres.get("nvd") is not None:
         data["nvd"] = nres["nvd"]
-        crit2, crit_ts = nres["crit2"], nres["crit_ts"]
+        hi2, hi_ts = nres["hi2"], nres["hi_ts"]
     else:
         data["nvd"] = prev.get("nvd", [])
         data["errors"].append("nvd")
@@ -1135,20 +1209,15 @@ def main():
         data["errors"].append("impact")
         data["impact"] = prev.get("impact", [])
 
-    try:
-        data["stats"] = build_stats(data.get("psirt", []), data.get("impact", []), crit2, crit_ts)
-        print("[성공] stats 위협수준:", data["stats"]["level"], "점수:", data["stats"]["score"])
-    except Exception as e:
-        print("[실패] stats", e)
-        data["errors"].append("stats")
-        data["stats"] = prev.get("stats", {})
+    data["stats"] = {"hi2": hi2, "hi_ts": hi_ts}
 
     OUT.mkdir(exist_ok=True)
     (OUT / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     (OUT / "index.html").write_text(INDEX_HTML.replace("__AUTO__", json.dumps(AUTO)), encoding="utf-8")
     (OUT / ".nojekyll").write_text("", encoding="utf-8")
     print("완료:", len(data["news"]), "news,", len(data["impact"]), "impact,", len(data["nvd"]), "nvd,",
-          len(data["kisa"]), "kisa,", len(data["events"]), "events / 소요", int(time.time() - t0), "초")
+          len(data["kisa"]), "kisa,", len(data["events"]), "events / 경보단계:",
+          data["alert"].get("level") or "-", "/ 소요", int(time.time() - t0), "초")
 
 
 # ----------------------------- 화면 (TV 브라우저 호환을 위해 단순 문법 사용) -----------------------------
@@ -1161,12 +1230,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{width:100%;height:100%;background:#050A16;overflow:hidden;font-family:'Noto Sans KR','Malgun Gothic','Apple SD Gothic Neo',sans-serif;color:#E5EEF9}
+/* 모든 그리드 칸은 minmax(0,1fr) 로 고정해, 글자가 길어도 화면 폭(1080px)을 넘어 오른쪽이 잘리지 않게 함 */
 #board{position:absolute;left:50%;top:50%;width:1080px;height:1920px;transform-origin:center center;
  background:radial-gradient(ellipse at 20% 0%,#0F2A4A 0%,#0A1428 45%,#050A16 100%);
- padding:14px;display:grid;grid-template-rows:116px 66px 160px 310px 290px 260px 250px 1fr 52px 28px;row-gap:10px}
-.panel{background:rgba(15,28,52,.85);border:1px solid rgba(34,211,238,.18);border-radius:20px;padding:16px 22px;overflow:hidden;position:relative}
+ padding:14px;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:116px 66px 160px 320px 282px 260px 248px 1fr 52px 28px;row-gap:10px}
+#board>*{min-width:0}
+.panel{background:rgba(15,28,52,.85);border:1px solid rgba(34,211,238,.18);border-radius:20px;padding:16px 22px;overflow:hidden;position:relative;min-width:0}
 .hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
-.ttl{font-size:26px;font-weight:900;letter-spacing:-.5px;color:#22D3EE;padding-left:12px;border-left:6px solid #22D3EE;line-height:1.1;min-width:0;white-space:nowrap}
+.ttl{font-size:26px;font-weight:900;letter-spacing:-.5px;color:#22D3EE;padding-left:12px;border-left:6px solid #22D3EE;line-height:1.1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ttl small{font-size:18px;font-weight:500;color:#7C93B2;margin-left:10px}
 .pg{display:flex;align-items:center;flex:none;margin-left:10px}
 .pb{width:44px;height:38px;border:0;border-radius:10px;background:rgba(34,211,238,.15);color:#22D3EE;font-size:28px;font-weight:900;line-height:36px;cursor:pointer;margin-left:6px}
@@ -1177,38 +1248,40 @@ html,body{width:100%;height:100%;background:#050A16;overflow:hidden;font-family:
 .fade.out{opacity:0}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:.35}}
 /* 헤더 */
-#head{display:grid;grid-template-columns:1fr auto;align-items:center;padding:0 10px}
+#head{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;padding:0 10px}
 .brand{display:flex;align-items:center}
-.brand svg{margin-right:16px}
+.brand svg{margin-right:16px;flex:none}
 .brand b{font-size:40px;font-weight:900;letter-spacing:-1px;display:block;line-height:1.1}
 .brand span{font-size:20px;color:#7C93B2}
 .clock{text-align:right}
 #clock{font-size:60px;font-weight:900;color:#22D3EE;line-height:60px;letter-spacing:-2px}
 #date{font-size:22px;font-weight:700;line-height:28px}
-/* 상태 바 */
+/* 상태 바: 사이버위기 경보 단계 + 신규 고위험 건수 */
 #status{display:flex;align-items:center;padding:6px 18px}
-.chip{display:flex;align-items:baseline;font-size:20px;font-weight:700;padding:4px 16px;border-radius:12px;background:rgba(255,255,255,.08);margin-right:22px;white-space:nowrap}
+.chip{display:flex;align-items:baseline;font-size:20px;font-weight:700;padding:4px 16px;border-radius:12px;background:rgba(255,255,255,.1);margin-right:22px;white-space:nowrap;flex:none}
+.chip a.lk{display:flex;align-items:baseline}
 .chip b{font-size:30px;font-weight:900;margin-left:8px}
-.chip small{font-size:13px;margin-left:8px;opacity:.7;font-weight:500}
+.chip small{font-size:13px;margin-left:8px;opacity:.75;font-weight:500}
 .chip.lv0{background:#34D399;color:#04281c}
 .chip.lv1{background:#FACC15;color:#111}
 .chip.lv2{background:#F97316;color:#111}
-#stats{display:flex;flex:1;justify-content:space-between}
-.st{display:flex;align-items:baseline;white-space:nowrap}
-.st .lb{font-size:17px;color:#9FB4CE;margin-right:8px}
-.st b{font-size:38px;font-weight:900;color:#22D3EE;line-height:1}
-.st em{font-style:normal;font-size:17px;color:#9FB4CE;margin-left:3px}
-.st .cid{font-family:Consolas,monospace;font-size:15px;color:#F97316;margin-left:8px}
+.chip.lv3{background:#EF4444;color:#fff}
+.chip.lvx{background:rgba(255,255,255,.12);color:#C7D6EA}
+.st{display:flex;align-items:baseline;white-space:nowrap;margin-left:auto}
+.st .lb{font-size:19px;color:#C7D6EA;margin-right:10px}
+.st b{font-size:40px;font-weight:900;color:#22D3EE;line-height:1}
+.st em{font-style:normal;font-size:19px;color:#9FB4CE;margin-left:4px}
+.st .nt{font-size:14px;color:#7C93B2;margin-left:12px}
 /* 날씨 */
-#wx{display:grid;grid-template-columns:280px 1fr;column-gap:18px;padding:12px 18px}
-.now{border-right:1px solid rgba(34,211,238,.18);padding-right:14px}
+#wx{display:grid;grid-template-columns:280px minmax(0,1fr);column-gap:18px;padding:12px 18px}
+.now{border-right:1px solid rgba(34,211,238,.18);padding-right:14px;min-width:0}
 .wh{display:flex;align-items:center;justify-content:space-between;margin-bottom:2px}
 .now .ttl{font-size:24px}
 .wpg{display:flex;align-items:center;flex:none}
 .wpg .pd{min-width:42px;margin:0 2px;font-size:16px}
 .now .big{font-size:56px;font-weight:900;line-height:1}
 .now .cond{font-size:20px;font-weight:700;color:#A9C1DE;line-height:26px}
-.week{display:grid;grid-template-columns:repeat(7,1fr);column-gap:8px}
+.week{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));column-gap:8px}
 .day{text-align:center;border-radius:14px;padding:4px 2px;background:rgba(255,255,255,.04)}
 .day.today{border:2px solid #22D3EE;background:rgba(34,211,238,.1)}
 .day.rain{background:rgba(59,130,246,.22)}
@@ -1217,19 +1290,20 @@ html,body{width:100%;height:100%;background:#050A16;overflow:hidden;font-family:
 .day .tt{font-size:20px;font-weight:700;line-height:24px}
 .day .tt i{font-style:normal;color:#7C93B2;font-weight:500}
 .day .pp{font-size:15px;color:#60A5FA;line-height:18px}
-/* 뉴스 행 */
-.row{display:grid;grid-template-columns:100px 1fr 80px;column-gap:12px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.07)}
+/* 뉴스 행 (4건씩) */
+.row{display:grid;grid-template-columns:100px minmax(0,1fr) 76px;column-gap:12px;align-items:center;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.07)}
 .row:last-child{border-bottom:0}
 .src{font-size:17px;font-weight:700;text-align:center;border-radius:8px;padding:4px 0;background:rgba(34,211,238,.15);color:#22D3EE}
-.t{font-size:25px;font-weight:700;line-height:1.28;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-.ago{font-size:17px;color:#7C93B2;text-align:right}
+.t{font-size:21px;font-weight:700;line-height:1.2;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:keep-all}
+.ago{font-size:16px;color:#7C93B2;text-align:right;white-space:nowrap}
 /* 취급 솔루션 영향 취약점 */
-.kev{display:grid;grid-template-columns:215px 1fr 100px;column-gap:12px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.07)}
+.kev{display:grid;grid-template-columns:205px minmax(0,1fr) 84px;column-gap:12px;align-items:center;padding:5px 0;border-bottom:1px solid rgba(255,255,255,.07)}
 .kev:last-child{border-bottom:0}
-.cve{font-family:Consolas,monospace;font-size:23px;font-weight:700;color:#22D3EE}
+.kev>div{min-width:0}
+.cve{font-family:Consolas,monospace;font-size:22px;font-weight:700;color:#22D3EE;white-space:nowrap}
 .kev .a{font-size:24px;font-weight:700;line-height:30px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kev .b{font-size:19px;line-height:24px;color:#C7D6EA;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.due{font-size:17px;text-align:right;color:#F97316;font-weight:700}
+.due{font-size:17px;text-align:right;color:#F97316;font-weight:700;white-space:nowrap}
 .tag{display:inline-block;font-size:15px;font-weight:900;padding:1px 8px;border-radius:6px;margin-right:8px;vertical-align:middle}
 .tag.our{background:#F97316;color:#111}
 .tag.rel{background:#A78BFA;color:#111}
@@ -1248,7 +1322,7 @@ a.nv,div.nv{display:block;padding:4px 0;border-bottom:1px solid rgba(255,255,255
 .nv2{font-size:17px;line-height:22px;color:#C7D6EA;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sc9{background:#EF4444;color:#fff}.sc7{background:#F97316;color:#111}
 /* 두 칸 (Cisco 권고 + KISA 보안공지) */
-.two{display:grid;grid-template-columns:1fr 1fr;column-gap:14px}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);column-gap:14px}
 .two .panel{padding:14px 18px}
 .mini{padding:3px 0;border-bottom:1px solid rgba(255,255,255,.07);font-size:20px;line-height:26px}
 .mini:last-child{border-bottom:0}
@@ -1256,7 +1330,7 @@ a.nv,div.nv{display:block;padding:4px 0;border-bottom:1px solid rgba(255,255,255
 .ks{font-size:15px;line-height:20px;color:#7C93B2}
 .empty{color:#7C93B2;font-size:20px;padding:10px 0;line-height:1.5}
 /* 국내 보안행사 */
-.ev{display:grid;grid-template-columns:1fr 100px;column-gap:14px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.07)}
+.ev{display:grid;grid-template-columns:minmax(0,1fr) 100px;column-gap:14px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.07)}
 .ev:last-child{border-bottom:0}
 .evl{display:flex;align-items:center;margin-bottom:2px}
 .dt{font-size:20px;font-weight:900;color:#22D3EE;white-space:nowrap;margin-right:10px}
@@ -1273,9 +1347,9 @@ a.nv,div.nv{display:block;padding:4px 0;border-bottom:1px solid rgba(255,255,255
 .tgN{background:rgba(34,211,238,.2);color:#22D3EE}
 /* 티커 */
 #ticker{padding:0 18px;display:flex;align-items:center;overflow:hidden}
-.live{font-size:18px;font-weight:900;color:#22D3EE;margin-right:16px;white-space:nowrap;display:flex;align-items:center}
+.live{font-size:18px;font-weight:900;color:#22D3EE;margin-right:16px;white-space:nowrap;display:flex;align-items:center;flex:none}
 .live i{display:inline-block;width:12px;height:12px;border-radius:50%;background:#34D399;margin-right:8px;animation:blink 1s infinite}
-#tkmask{flex:1;overflow:hidden;white-space:nowrap}
+#tkmask{flex:1;min-width:0;overflow:hidden;white-space:nowrap}
 #tk{display:inline-block;white-space:nowrap;will-change:transform}
 @keyframes tkscroll{from{transform:translateX(0)}to{transform:translateX(-50%)}}
 .ti{display:inline-block;font-size:24px;font-weight:700;margin-right:56px}
@@ -1320,18 +1394,14 @@ a.lk:hover,a.lk:focus{outline:2px solid #22D3EE;outline-offset:2px;border-radius
   </div>
 
   <div id="status" class="panel">
-    <div id="chip" class="chip lv0">위협 수준<b>-</b><small>자체 산정</small></div>
-    <div id="stats">
-      <div class="st"><span class="lb">신규 악용(2일)</span><b id="c1">0</b><em>건</em></div>
-      <div class="st"><span class="lb">Critical 9.0+(2일)</span><b id="c2">0</b><em>건</em></div>
-      <div class="st"><span class="lb">취급 솔루션 영향(7일)</span><b id="c3">0</b><em>건</em><span class="cid" id="c3id"></span></div>
-    </div>
+    <div id="chip" class="chip lvx">사이버위기 경보<b>-</b><small>확인 중</small></div>
+    <div class="st"><span class="lb">신규 고위험 (CVSS 8.0+ · 최근 2일)</span><b id="c1">0</b><em>건</em><span class="nt">NVD 전체 집계</span></div>
   </div>
 
   <div id="wx" class="panel"></div>
 
   <div class="panel">
-    <div class="hd"><div class="ttl">오늘의 보안뉴스<small>어제·오늘</small></div>
+    <div class="hd"><div class="ttl">오늘의 보안뉴스<small>최신 20건</small></div>
       <div class="pg"><button class="pb" onclick="nav('news',-1)">&lsaquo;</button><span class="pd" id="d-news"></span><button class="pb" onclick="nav('news',1)">&rsaquo;</button></div></div>
     <div id="news" class="fade"></div>
   </div>
@@ -1441,8 +1511,8 @@ function wxnav(d){
 
 /* ---------- 버튼·드래그 넘김 패널 ---------- */
 var LIST={news:[],impact:[],nvd:[],psirt:[],kisa:[],events:[]};
-var PER={news:3,impact:3,nvd:3,psirt:3,kisa:2,events:2};
-var MAXP={news:4,impact:5,nvd:7,psirt:2,kisa:6,events:8};
+var PER={news:4,impact:3,nvd:3,psirt:3,kisa:2,events:2};
+var MAXP={news:5,impact:5,nvd:7,psirt:2,kisa:6,events:8};
 var PAGE={news:0,impact:0,nvd:0,psirt:0,kisa:0,events:0};
 var EMPTY={
  news:'<div class="empty">뉴스 데이터 없음</div>',
@@ -1514,7 +1584,7 @@ function bindSwipe(id,fn){
 bindSwipe('wx',wxnav);
 if(AUTO.wx>0)setInterval(function(){wxnav(1)},AUTO.wx*1000);
 
-/* ---------- 상태 바 ---------- */
+/* ---------- 상태 바: 사이버위기 경보 단계 + 신규 고위험 건수 ---------- */
 function countTo(el,to){
  to=+to||0;
  var cur=el.getAttribute('data-v'),from=cur==null?0:+cur;
@@ -1522,13 +1592,14 @@ function countTo(el,to){
  el.setAttribute('data-v',to);
  var step=0,steps=16;clearInterval(el._t);
  el._t=setInterval(function(){step++;el.textContent=Math.round(from+(to-from)*step/steps);if(step>=steps){clearInterval(el._t);el.textContent=to}},35)}
-function renderStatus(st){
- st=st||{};
- var lv={'안정':0,'주의':1,'경계':2}[st.level];if(lv==null)lv=0;
- $('chip').className='chip lv'+lv;
- $('chip').innerHTML='위협 수준<b>'+esc(st.level||'-')+'</b><small>자체 산정</small>';
- countTo($('c1'),st.new2);countTo($('c2'),st.crit2);countTo($('c3'),st.imp7);
- $('c3id').textContent=(st.imp_ids||[]).join(', ')}
+function renderStatus(d){
+ var al=d.alert||{},st=d.stats||{};
+ var map={'관심':0,'주의':1,'경계':2,'심각':3},lv=map[al.level];
+ $('chip').className='chip '+(lv==null?'lvx':'lv'+lv);
+ var small=al.ok?(al.date?al.date.slice(5).replace('-','/')+' 공지':'KISA'):'확인 필요';
+ var inner='사이버위기 경보<b>'+esc(al.level||'-')+'</b><small>'+esc(small)+'</small>';
+ $('chip').innerHTML=/^https?:\/\//i.test(al.link||'')?'<a class="lk" href="'+esc(al.link)+'" target="_blank" rel="noopener">'+inner+'</a>':inner;
+ countTo($('c1'),st.hi2)}
 
 /* ---------- 하단 티커 ---------- */
 var TK_LAST='';
@@ -1554,7 +1625,7 @@ function buildTicker(d){
 
 function render(d){
  safe(function(){renderWx(d.weather)});
- LIST.news=(d.news||[]).slice(0,12);
+ LIST.news=(d.news||[]).slice(0,20);
  LIST.impact=(d.impact||[]).slice(0,15);
  LIST.nvd=(d.nvd||[]).slice(0,20);
  LIST.psirt=(d.psirt||[]).slice(0,6);
@@ -1563,7 +1634,7 @@ function render(d){
  var lg=(d.ev_log||[]).join(' · ');
  EMPTY.events='<div class="empty">표시할 국내 보안 행사가 없습니다.<br><span style="font-size:15px;color:#7C93B2">수집 결과: '+esc(lg||'기록 없음')+'</span></div>';
  ['news','impact','nvd','psirt','kisa','events'].forEach(function(n){safe(function(){paint(n)})});
- safe(function(){renderStatus(d.stats)});
+ safe(function(){renderStatus(d)});
  safe(function(){buildTicker(d)});
  tick()}
 
