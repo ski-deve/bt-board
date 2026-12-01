@@ -1,21 +1,27 @@
 name: update
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "4,14,24,34,44,54 * * * *"
   workflow_dispatch:
+concurrency:
+  group: bee-board-update
+  cancel-in-progress: false
 permissions:
   contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python fetch_data.py
+      - name: collect
+        run: python fetch_data.py
+        timeout-minutes: 7
         env:
-          KMA_API_KEY: ${{ secrets.KMA_API_KEY }}
+          NVD_API_KEY: ${{ secrets.NVD_API_KEY }}
       - uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
