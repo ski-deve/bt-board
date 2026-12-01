@@ -4,20 +4,30 @@
 비테크놀로지 보안 전광판 - 수집기 + 화면 생성기 (GitHub Actions 용)
 
 실행하면 site/ 폴더에 파일을 만듭니다.
-  site/data.json   : 보안뉴스 / CISA KEV / NVD(CVSS 8.0 이상, 주요 SW 7.0 이상) / Cisco 권고 /
-                     KISA 보안공지 / 국내 보안행사 / 부산·서울 날씨 / 통계
+  site/data.json   : 보안뉴스 / 취급 솔루션 영향 취약점 / 신규 고위험 CVE / Cisco 권고 / KISA 보안공지 /
+                     국내 보안행사 / 부산·서울 날씨 / 통계
   site/index.html  : 1080x1920 세로 전광판 화면 (data.json 을 60초마다 다시 읽음)
 
-국내 보안행사 (세 곳에서 수집)
-  1) events.json 에 직접 등록한 확정 일정 (날짜가 지나면 자동 숨김)
-     [{"date":"2026-12-03","end":"2026-12-03","time":"14:00","title":"행사명","place":"장소","link":"https://...","type":"교육"}]
-     end, time, place, link, type 은 생략 가능
-  2) 벡스코 행사일정 중 IT·AI·보안 관련 행사
-  3) TARGET_SITES 부산 기관 게시판의 IT·AI·보안 교육/세미나 공고
+패널 구성
+  - 취급 솔루션 영향 취약점 : 우리가 취급하는 솔루션 자체(Cisco 등)와 관련 SW(nginx, Java, DB, 방화벽·VPN 등)의 취약점
+      출처: CISA 악용 목록(KEV, 최근 30일) + NVD 제품 키워드 검색(최근 21일, 7.0 이상) + Cisco PSIRT
+  - 신규 고위험 CVE : NVD CVSS 8.0 이상 최신 20건 (위 패널에 해당하는 취급 솔루션·관련 SW 건은 제외)
+  - 국내 보안행사 : events.json 직접 등록 + 벡스코 + 기관 게시판 (신청기간·행사일이 지난 항목은 자동 제외)
+
+실행 시간을 줄이기 위한 방식
+  - 뉴스·KISA·행사·날씨·NVD 를 동시에 수집합니다.
+  - 오래 걸리는 항목(행사 사이트 수집, NVD 제품 키워드 조회, Critical 건수 집계)은 일정 시간 동안 이전 결과를 재사용합니다.
+  - NVD API 키(무료)를 저장소 Secret 'NVD_API_KEY' 로 등록하면 NVD 조회 대기가 크게 줄어듭니다 (선택).
+
+events.json 예시 (저장소 최상위, 없어도 동작)
+  [{"date":"2026-12-03","end":"2026-12-03","time":"14:00","title":"행사명","place":"장소",
+    "link":"https://...","type":"교육","apply_end":"2026-11-30"}]
+  end, time, place, link, type, apply_end(신청 마감일) 은 생략 가능
 
 외부 라이브러리 없이 파이썬 3 표준 라이브러리만 사용합니다.
 로컬 테스트:  python fetch_data.py  ->  site 폴더에서  python -m http.server 8080
 """
+import concurrent.futures
 import email.utils
 import html
 import http.cookiejar
@@ -25,6 +35,7 @@ import json
 import os
 import re
 import ssl
+import threading
 import time
 import datetime as dt
 import urllib.parse
@@ -37,6 +48,9 @@ NEWS_FEEDS = [
     ("보안뉴스", "https://www.boannews.com/rss/allArticle.xml"),
     ("데일리시큐", "https://www.dailysecu.com/rss/allArticle.xml"),
 ]
+# 제목에 있으면 뉴스에서 제외 (경조사·인사 기사)
+EXCLUDE_NEWS = ["화촉", "부고", "부음", "별세", "타계", "빈소", "조문", "결혼", "[인사]", "[동정]"]
+
 CISCO_PSIRT = "https://sec.cloudapps.cisco.com/security/center/psirtrss20/CiscoSecurityAdvisory.xml"
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 EVENTS_FILE = Path("events.json")
@@ -54,75 +68,83 @@ KISA_RSS = [
     "https://knvd.krcert.or.kr/rss/security/notice",
     "https://knvd.krcert.or.kr/rss/securityNotice.do",
 ]
-KISA_MAX = 12      # 수집 개수
+KISA_MAX = 12
 
-# NVD 신규 취약점: 점수 기준과 표시 개수
-NVD_MIN = 8.0      # 이 점수 이상만 표시
-WATCH_MIN = 7.0    # 아래 '주요 SW'는 이 점수 이상이면 표시 (Java, nginx 등)
-NVD_MAX = 20       # 최신순으로 최대 몇 건
-NVD_DAYS = 4       # 최근 며칠 안에 공개된 것을 대상으로 할지
-WATCH_MAX = 8      # 주요 SW 항목을 목록에 우선 포함하는 최대 개수
+# ----- NVD 신규 고위험 CVE -----
+NVD_MIN = 8.0                 # 이 점수 이상만 표시
+NVD_MAX = 20                  # 최신순 최대 건수
+NVD_WINDOWS = (6, 24, 48)     # 최근 몇 시간 분량부터 조회할지 (20건이 모이면 멈춤)
+CRIT_MIN = 9.0                # 상태 바 'Critical' 기준
+CRIT_INTERVAL = 2 * 3600      # Critical 건수는 이 간격으로만 새로 집계 (48시간 전체 조회가 무거움)
 
-# 주요 SW 감시 (표시 이름, 영문 설명에서 찾을 정규식). 필요하면 줄을 추가하세요.
-WATCH = [
-    ("Java", r"openjdk|\bjdk\b|\bjava(?!script)\b|graalvm"),
-    ("nginx", r"\bnginx\b|\bngx_"),
-    ("Apache", r"apache (?:http|httpd|tomcat|struts|log4j)|\btomcat\b|\bhttpd\b|\blog4j\b"),
-    ("OpenSSH", r"\bopenssh\b"),
-    ("OpenSSL", r"\bopenssl\b"),
-    ("Spring", r"spring (?:framework|boot|cloud)"),
-    ("PHP", r"\bphp\b"),
-    ("Node.js", r"node\.js"),
-]
+# ----- 취급 솔루션 영향 취약점 -----
+KEV_DAYS = 30                 # CISA 악용 목록: 최근 며칠
+PSIRT_DAYS = 30               # Cisco 권고: 최근 며칠
+REL_DAYS = 21                 # NVD 제품 키워드 검색: 최근 며칠
+REL_MIN = 7.0                 # 연관 SW 는 이 점수 이상만 (솔루션 자체도 동일)
+REL_INTERVAL = 2 * 3600       # NVD 제품 키워드 조회 결과 재사용 시간
+IMPACT_MAX = 15               # 화면에 보여줄 최대 건수
+# NVD 에서 제품명으로 검색할 키워드 (OR 검색이 안 되어 하나씩 조회합니다. 키 없으면 키워드당 약 6.5초)
+REL_KEYWORDS = ["genians", "axgate", "netand", "nginx", "openjdk", "apache tomcat", "apache http server",
+                "spring framework", "openssh", "mysql server", "postgresql", "microsoft exchange",
+                "fortios", "pan-os"]
+
+NVD_API_KEY = os.environ.get("NVD_API_KEY", "").strip()
+NVD_GAP = 0.8 if NVD_API_KEY else 6.5     # NVD 호출 간 최소 간격(초): 키 없으면 30초에 5회 제한
 
 # 위협 수준 (자체 산정 기준이며 국가 공식 경보 단계와 무관합니다)
-#   점수 = 신규 악용(최근 2일, 최대 8) + 취급 제품 해당(7일, 건당 3점, 최대 6) + Critical(9.0 이상) CVE 건수 가산점(최대 2점) + Cisco 치명·높음 권고(3점)
+#   점수 = 신규 악용(최근 2일, 최대 6) + Critical 9.0+ 건수 구간(20건 이상 1, 50건 이상 2, 100건 이상 3)
+#          + 취급 솔루션 영향 중 실제 악용 확인 건(7일, 건당 3점, 최대 6) + Cisco 치명·높음 권고(3점)
 THREAT_MID = 5     # 이 점수 이상이면 "주의"
 THREAT_HIGH = 10   # 이 점수 이상이면 "경계"
-CRIT_MIN = 9.0     # Critical 기준 점수
-# 최근 2일 Critical(9.0 이상) 건수에 따른 가산점: (건수 이상, 가산점) - 큰 건수부터 적습니다. 상태 바 숫자를 보고 조정하세요.
-CRIT_TIERS = ((300, 2), (150, 1))
+CRIT_STEPS = ((100, 3), (50, 2), (20, 1))
 
 # 자동 넘김 간격(초). 0 이면 끔 (기본: 버튼·드래그로 수동 넘김)
-AUTO = {"news": 0, "kev": 0, "nvd": 0, "psirt": 0, "kisa": 0, "events": 0, "wx": 0}
+AUTO = {"news": 0, "impact": 0, "nvd": 0, "psirt": 0, "kisa": 0, "events": 0, "wx": 0}
 
-# 국내(부산) 교육·세미나·행사를 가져올 기관 게시판
+# ----- 국내(부산) 교육·세미나·행사 -----
+EVENTS_INTERVAL = 3 * 3600     # 기관 사이트·벡스코 수집 결과 재사용 시간
+BOARD_AGE_DAYS = 45            # 신청기간을 알 수 없는 공고는 게시 후 이 일수가 지나면 제외
+
 TARGET_SITES = [    {        "name": "부산정보산업진흥원_ICT교육",        "url": "https://bipa.kr/board/training/list",        "domain": "https://bipa.kr",        "require_param": "seq="    },    {        "name": "부산정보산업진흥원_일반공고",        "url": "https://bipa.kr/board/notice/list",        "domain": "https://bipa.kr",        "require_param": "seq="    },    {        "name": "부산경제진흥원_소상공인디지털",        "url": "https://www.bepa.kr/kor/view.do?no=1502",        "domain": "https://www.bepa.kr",        "require_param": "idx="    },    {        "name": "부산경제진흥원_기업지원사업",        "url": "https://www.bepa.kr/kor/view.do?no=1505",        "domain": "https://www.bepa.kr",        "require_param": "idx="    },    {        "name": "부산과학기술고등교육진흥원_사업",        "url": "https://www.bistep.re.kr/board.es?mid=a10301010000&bid=0002",        "domain": "https://www.bistep.re.kr",        "require_param": "nttSn="    },    {        "name": "부산상공회의소_교육행사",        "url": "https://www.bcci.or.kr/",        "domain": "https://www.bcci.or.kr",        "require_param": "seq="    },    {        "name": "부산지방중소벤처기업청_공고",        "url": "https://www.mss.go.kr/site/busan/ex/bbs/List.do?cbIdx=277",        "domain": "https://www.mss.go.kr",        "require_param": "seq="    }]
 BEXCO_URL = "https://www.bexco.co.kr/kor/CMS/EventScheduleMgr/list.do?mCode=MN214"
 BEXCO_DOMAIN = "https://www.bexco.co.kr"
 
-# 기술 키워드: 제목에 하나라도 있어야 통과
-# 영문 약어(AI, SW 등)는 앞뒤에 영문자가 붙지 않은 경우만 일치로 봅니다.
+# 기술 키워드: 제목에 하나라도 있어야 통과 (영문 약어는 앞뒤에 영문자가 붙지 않은 경우만 일치)
 TECH_KW = [
-    "AI", "인공지능", "소프트웨어", "SW", "클라우드", "보안", "정보보호", "security",
-    "디지털", "ICT", "데이터", "테크", "코딩", "tech", "아키텍처", "네트워크", "인프라", "dx", "ax", "llm"
+    "AI", "인공지능", "소프트웨어", "SW", "클라우드", "보안", "정보보호",
+    "디지털", "전환", "AX", "ICT", "사이버", "데이터", "테크", "코딩",
+    "프로그래밍", "오픈스택", "AWS", "아키텍처", "챗봇", "테스팅", "에이지테크"
 ]
 # 보안 관련 공고는 목록 앞쪽에 먼저 보여주고 "보안" 태그를 붙입니다 (소문자로 비교)
 SEC_KW = ["보안", "정보보호", "사이버", "해킹", "개인정보", "랜섬", "침해", "암호", "isms", "제로트러스트",
-          "ciso", "시큐리티", "security", "cyber", "정보통신망", "취약점", "관제", "악성코드", "정보보안", "isms"]
+          "ciso", "시큐리티", "security", "cyber", "정보통신망", "취약점"]
 # 제목 또는 링크에 있으면 제외
 EXCLUDE_KW = [
     "마감", "종료", "완료", "결과", "state=end",
     "임차", "임대", "점포", "상가", "입주", "창업",
     "무역사절단", "사절단", "수출", "환급", "온누리", "전통시장", "자금지원", "안전경영", "해양산업",
-    "웨딩", "결혼", "음식", "요리", "식품", "채용", "일자리", "취업", "면접", "결혼",
+    "웨딩", "결혼", "음식", "요리", "식품", "채용", "일자리", "취업", "면접",
     "캠핑", "펫", "반려동물", "뷰티", "패션", "미술", "공연", "축제", "관광", "여행", "국악",
     "입찰", "계약", "낙찰", "용역", "합격", "성료", "마쳐", "마치", "성황", "폐막", "수료"
 ]
-# 행사 종류 자동 분류 (앞에서부터 먼저 일치하는 것을 사용)
 EVENT_TYPES = [
-    ("웨비나", ["웨비나", "온라인", "강의", "강연"]),
+    ("웨비나", ["웨비나", "온라인 강연"]),
     ("컨퍼런스", ["컨퍼런스", "콘퍼런스"]),
-    ("박람회", ["박람회", "전시회", "페어", "expo"]),
-    ("교육", ["교육", "강좌", "강의", "실습", "훈련", "과정", "양성", "특강", "캠프"]),
+    ("교육", ["교육", "강좌", "아카데미", "실습", "훈련", "과정", "양성", "특강", "캠프"]),
     ("세미나", ["세미나", "포럼", "설명회", "워크숍", "강연"]),
 ]
+# 공고 본문에서 신청(접수) 기간 / 행사 일정을 찾을 때 쓰는 말
+APPLY_KEYS = ("접수기간", "신청기간", "모집기간", "접수 기간", "신청 기간", "모집 기간", "접수일정", "신청일정",
+              "참가신청", "접수마감", "신청마감", "모집마감")
+EVENT_KEYS = ("교육기간", "교육 기간", "교육일정", "교육 일정", "교육일시", "행사일시", "행사기간", "개최일시",
+              "운영기간", "일시")
+STOP_RE = re.compile(r"장소|대상|문의|비용|내용|방법|인원|정원|교육기간|교육일정|교육일시|행사일시|접수기간|신청기간|모집기간")
 
 OUT = Path("site")
 UA = {"User-Agent": "Mozilla/5.0 (BeeBoard/1.0)"}
 KST = dt.timezone(dt.timedelta(hours=9))
 
-# 기관 사이트용 브라우저 헤더
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
@@ -142,11 +164,9 @@ try:
 except Exception:
     pass
 
-_KEV_CACHE = None   # KEV 원본 (한 번만 내려받아 재사용)
-_NVD_TOTAL = None   # 최근 2일 CVSS 8.0 이상 CVE 건수
-_NVD_CRIT = None    # 최근 2일 Critical(9.0 이상) CVE 건수
-_NVD_WATCH = None   # 최근 2일 주요 SW(Java, nginx 등) 해당 CVE 건수
-EV_LOG = []         # 행사 수집 결과 요약 (화면에 표시)
+_KEV_CACHE = None
+_KEV_LOCK = threading.Lock()
+_NVD_LAST = 0.0
 
 
 # ----------------------------- 유틸 -----------------------------
@@ -174,18 +194,18 @@ def decode_html(raw, ctype=""):
     return raw.decode("utf-8", "ignore")
 
 
-def fetch_html(url, domain, timeout=15):
+def fetch_html(url, domain, timeout=10, tries=1):
     """먼저 사이트 대문을 방문해 쿠키를 받고, Referer 를 붙여 목록을 요청"""
     h = dict(BROWSER_HEADERS)
     h["Referer"] = domain + "/"
     last = None
-    for _ in range(2):
+    for i in range(tries):
         try:
             jar = http.cookiejar.CookieJar()
             op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar),
                                              urllib.request.HTTPSHandler(context=_CTX))
             try:
-                op.open(urllib.request.Request(domain, headers=h), timeout=8).read(2048)
+                op.open(urllib.request.Request(domain, headers=h), timeout=6).read(2048)
             except Exception:
                 pass
             with op.open(urllib.request.Request(url, headers=h), timeout=timeout) as r:
@@ -194,7 +214,8 @@ def fetch_html(url, domain, timeout=15):
             return decode_html(raw, ctype)
         except Exception as e:
             last = e
-            time.sleep(1.5)
+            if i + 1 < tries:
+                time.sleep(1.5)
     raise last
 
 
@@ -272,7 +293,6 @@ ATTACKS = [
 ]
 DEFAULT_ATK = ("기타 취약점", "상세 내용은 원문 확인", 3)
 
-# 대상 분류: (영어 단어들, 분류 이름)
 DEFAULT_CAT = "기타 SW·장비"
 CATS = [
     (("vpn", "firewall", "adaptive security appliance", "asa", "ftd", "firepower", "fortios", "fortigate",
@@ -288,21 +308,39 @@ CATS = [
     (("vmware", "esxi", "vcenter", "hyper-v", "citrix", "kubernetes", "docker", "gitlab", "jenkins", "ibm",
       "sap", "gpustack", "aspera"), "서버·플랫폼"),
 ]
-# 분류별 우리 취급 솔루션 제안 (영업 포인트)
-SOL = {
-    "방화벽·VPN": "AXGATE·Cisco FirePower",
-    "메일 서버": "Cisco ESA",
-    "웹·서버 SW": "SolidStep·MetiEye",
-    "OS·커널": "지니언스 EDR",
-    "웹 브라우저": "지니언스 EDR",
-    "데이터베이스": "넷앤드 DB접근통제",
-    "네트워크·IoT 장비": "지니언스 NAC·Meraki",
-    "서버·플랫폼": "SolidStep·넷앤드 PSM",
-    "Cisco 장비·SW": "Cisco 보안 패치",
-    DEFAULT_CAT: "Ai-Spera CTI",
-}
-OUR_VENDORS = ("cisco", "genians", "axgate", "netand", "ai-spera", "ssr")
 SEV_KO = {"Critical": "치명", "High": "높음", "Medium": "중간", "Low": "낮음"}
+
+# ----- 취급 솔루션 매칭 -----
+# 솔루션 자체: (표시 이름, 영문 설명에서 찾을 정규식, 연결 솔루션 문구)
+OWN = [
+    ("Cisco", r"\bcisco\b", "Cisco 보안 패치"),
+    ("지니언스", r"genians|지니언스", "지니언스 EDR·NAC"),
+    ("AXGATE", r"axgate|악스게이트", "AXGATE 방화벽·VPN"),
+    ("SSR", r"metieye|solidstep", "SSR MetiEye·SolidStep"),
+    ("넷앤드", r"netand|넷앤드", "넷앤드 PSM·PAM"),
+    ("Ai-Spera", r"ai-?spera|아이스페라", "Ai-Spera CTI·ASM"),
+]
+# 관련 SW·개발 서비스: 영향받는 고객 환경을 점검할 때 연결할 솔루션
+RELATED = [
+    ("nginx", r"(?<![\w-])nginx(?![\w-])", "SolidStep·MetiEye"),
+    ("Java", r"openjdk|(?<![\w.-])jdk(?![\w.-])|oracle java|java se|graalvm|(?<![\w.-])java(?![\w.-])",
+     "SolidStep·MetiEye"),
+    ("Apache", r"apache tomcat|apache http server|apache httpd|(?<![\w-])httpd(?![\w-])|log4j|apache struts|"
+              r"(?<![\w-])struts(?![\w-])", "SolidStep·MetiEye"),
+    ("Spring", r"spring (?:framework|boot|cloud|security)", "SolidStep·MetiEye"),
+    ("PHP", r"(?<![\w-])php(?![\w-]) (?:versions?|before|prior|8\.|7\.)|php-cgi|php-fpm", "SolidStep·MetiEye"),
+    ("IIS", r"microsoft iis|internet information services", "SolidStep·MetiEye"),
+    ("DB", r"mysql server|mysql database|postgresql (?:server|before|prior|\d)|microsoft sql server|"
+          r"oracle database|mariadb server|(?<![\w-])mssql(?![\w-])", "넷앤드 DB접근통제"),
+    ("OpenSSH", r"(?<![\w-])openssh(?![\w-])", "넷앤드 PSM"),
+    ("원격접속", r"remote desktop services|remote desktop protocol|(?<![\w-])rdp(?![\w-])|teamviewer|anydesk",
+     "넷앤드 PSM"),
+    ("방화벽·VPN", r"fortios|fortigate|fortiproxy|fortiweb|pan-os|globalprotect|palo alto|ivanti connect|"
+                 r"pulse secure|sonicwall|netscaler|citrix gateway|big-ip|check point|sophos firewall|"
+                 r"watchguard|juniper|barracuda", "AXGATE·Cisco FirePower"),
+    ("메일", r"microsoft exchange|(?<![\w-])zimbra(?![\w-])|roundcube|(?<![\w-])exim(?![\w-])|postfix",
+     "Cisco ESA"),
+]
 
 
 def classify(*texts):
@@ -323,28 +361,16 @@ def categorize(text):
     return DEFAULT_CAT
 
 
-# 설명문에서 "취약한 제품명" 부분이 끝나는 지점 (예: "NGINX Open Source ... have", "In PHP versions ... allows")
-_SUBJ_END = re.compile(r"\b(?:allows?|allowing|could|can|may|might|contains?|is vulnerable|are vulnerable|has|have|had|exposes?|"
-                       r"fails?|does not|do not|lacks?|permits?|enables?|mishandles?|uses?|is affected|are affected)\b|\.\s|;")
-_WATCH_GUARD = ("PHP", "Java", "Node.js")   # 언어/런타임 이름은 'PHP 기반 앱'처럼 다른 제품 설명에 자주 쓰여 추가 확인
-_AFTER = re.compile(r"[\s\-]*(?:based|powered|framework|sdk|packages?|scripts?|code|files?|objects?|web ?shell|plugins?|cms|"
-                    r"apps?|applications?|wrappers?|bindings?|connectors?|drivers?|integration|clients?)\b")
-_BEFORE = re.compile(r"(?:\bfor|\bon|\bwith|\busing|written in|built (?:with|on)|based on|powered by|running on|runs on)\s+(?:the\s+)?$")
-
-
-def watch_label(text):
-    """주요 SW(Java, nginx 등) 해당 시 표시 이름, 아니면 빈 문자열.
-    설명문 앞부분의 '취약한 제품명'만 확인합니다. 설명 뒤쪽에 PHP·Java·Node.js 가 언급만 된 다른 제품
-    (예: PHP 파일 업로드가 가능한 관리 도구, Node.js 연동 앱)은 주요 SW 로 표시하지 않습니다."""
-    t = (text or "")[:160]
-    m = _SUBJ_END.search(t)
-    subj = (t[:m.start()] if m else t).lower()
-    for name, pat in WATCH:
-        for mm in re.finditer(pat, subj):
-            if name in _WATCH_GUARD and (_AFTER.match(subj, mm.end()) or _BEFORE.search(subj[:mm.start()])):
-                continue
-            return name
-    return ""
+def match_product(text):
+    """취급 솔루션 자체('솔루션') / 관련 SW('연관SW') 해당 여부. 아니면 ('', '', '')"""
+    low = (text or "").lower()
+    for label, pat, sol in OWN:
+        if re.search(pat, low):
+            return "솔루션", label, sol
+    for label, pat, sol in RELATED:
+        if re.search(pat, low):
+            return "연관SW", label, sol
+    return "", "", ""
 
 
 def guess_product(desc):
@@ -360,28 +386,6 @@ def guess_product(desc):
         return desc[:40]
 
 
-def kev_item(v):
-    name = v.get("vulnerabilityName", "")
-    vendor = v.get("vendorProject", "")
-    product = v.get("product", "")
-    short = v.get("shortDescription", "")
-    atk, eff, lvl = classify(name, short)
-    cat = categorize(" ".join([vendor, product, name, short]))
-    if cat == DEFAULT_CAT and "cisco" in vendor.lower():
-        cat = "Cisco 장비·SW"
-    return {
-        "cve": v.get("cveID", ""),
-        "vendor": vendor,
-        "product": product,
-        "name": name,
-        "added": v.get("dateAdded", ""),
-        "due": v.get("dueDate", ""),
-        "ransom": v.get("knownRansomwareCampaignUse", "") == "Known",
-        "ours": any(k in vendor.lower() for k in OUR_VENDORS),
-        "atk": atk, "eff": eff, "lvl": lvl, "cat": cat, "sol": SOL.get(cat, SOL[DEFAULT_CAT]),
-    }
-
-
 def psirt_item(x):
     desc = x.get("desc", "")
     atk, eff, lvl = classify(x["title"], desc)
@@ -395,27 +399,12 @@ def psirt_item(x):
             "atk": atk, "eff": eff, "lvl": lvl, "cat": cat, "sev": sev}
 
 
-# ----------------------------- 수집: 뉴스 / 취약점 -----------------------------
-# 보안과 무관한 기사(경조사·인사·동정 등) 제외
-#   - [화촉] [부고] [인사] 처럼 말머리가 붙은 기사
-#   - 결혼식·청첩·부친상 처럼 경조사가 분명한 표현
-#   (제목에 '결혼'이 들어간 일반 보안 기사는 통과: 예) 결혼정보회사 개인정보 유출)
-NOISE_TAG_RE = re.compile(r"^\s*[\[\(【<]\s*(?:화촉|결혼|혼사|청첩|부고|부음|경조사?|인사|동정)\s*[\]\)】>]")
-NOISE_RE = re.compile(
-    r"화촉|청첩|혼례|결혼식|결혼\s*(?:합니다|했습니다|소식)|(?:장남|장녀|차남|차녀|아들|딸|본인)\s*결혼"
-    r"|부고|부음|부친상|모친상|빙부상|빙모상|장인상|장모상|시부상|시모상|조부상|조모상|별세|빈소|발인|영결식")
-
-
-def is_noise(title):
-    t = title or ""
-    return bool(NOISE_TAG_RE.search(t) or NOISE_RE.search(t))
-
-
+# ----------------------------- 수집: 뉴스 / Cisco / KEV -----------------------------
 def fetch_news():
     items, ok = [], 0
     for name, url in NEWS_FEEDS:
         try:
-            items += [x for x in parse_rss(url, name) if not is_noise(x["title"])]
+            items += parse_rss(url, name)
             ok += 1
         except Exception as e:
             print("[실패] 뉴스", name, e)
@@ -423,6 +412,8 @@ def fetch_news():
         raise RuntimeError("모든 뉴스 피드 실패")
     seen, uniq = set(), []
     for it in sorted(items, key=lambda x: x["ts"], reverse=True):
+        if any(k in it["title"] for k in EXCLUDE_NEWS):      # 경조사·인사 기사 제외
+            continue
         key = re.sub(r"\W", "", it["title"])[:30]
         if key in seen:
             continue
@@ -434,22 +425,46 @@ def fetch_news():
     return (recent if len(recent) >= 12 else uniq)[:30]
 
 
+def fetch_psirt():
+    items = parse_rss(CISCO_PSIRT, "Cisco")
+    items.sort(key=lambda x: x["ts"], reverse=True)
+    return [psirt_item(x) for x in items[:6]]
+
+
 def load_kev():
     global _KEV_CACHE
-    if _KEV_CACHE is None:
-        _KEV_CACHE = json.loads(http_get(KEV_URL, 40).decode("utf-8"))
+    with _KEV_LOCK:
+        if _KEV_CACHE is None:
+            _KEV_CACHE = json.loads(http_get(KEV_URL, 40).decode("utf-8"))
     return _KEV_CACHE
 
 
-def fetch_kev():
-    data = load_kev()
-    vulns = sorted(data.get("vulnerabilities", []),
-                   key=lambda v: (v.get("dateAdded", ""), v.get("cveID", "")), reverse=True)[:8]
-    return [kev_item(v) for v in vulns]
+# ----------------------------- 수집: NVD (신규 고위험 + 제품 키워드) -----------------------------
+def nvd_get(params, timeout=60):
+    """NVD 호출. 호출 간 최소 간격(NVD_GAP)을 지키고 한 번 재시도"""
+    global _NVD_LAST
+    url = "https://services.nvd.nist.gov/rest/json/cves/2.0?" + urllib.parse.urlencode(params)
+    headers = dict(UA)
+    if NVD_API_KEY:
+        headers["apiKey"] = NVD_API_KEY
+    last = None
+    for _ in range(2):
+        wait = _NVD_LAST + NVD_GAP - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        _NVD_LAST = time.time()
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception as e:
+            last = e
+            print("[재시도] NVD", e)
+            time.sleep(4)
+    raise last
 
 
 def nvd_ts(s):
-    """NVD 공개 시각(UTC)을 epoch 초로 변환"""
     try:
         return int(dt.datetime.fromisoformat(str(s)[:19]).replace(tzinfo=dt.timezone.utc).timestamp())
     except Exception:
@@ -470,82 +485,169 @@ def best_score(metrics):
     return best
 
 
-def fetch_nvd():
-    """NVD 에서 최근 NVD_DAYS 일 공개분을 받아 CVSS(v4.0 포함) NVD_MIN 이상, 주요 SW 는 WATCH_MIN 이상을 최신 공개순으로 NVD_MAX 건 반환"""
-    global _NVD_TOTAL, _NVD_CRIT, _NVD_WATCH
-    now = dt.datetime.now(dt.timezone.utc)
-    start = now - dt.timedelta(days=NVD_DAYS)
-    q = urllib.parse.urlencode({
-        "pubStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000"),
-        "pubEndDate": now.strftime("%Y-%m-%dT%H:%M:%S.000"),
-        "resultsPerPage": 2000,
-    })
-    base = "https://services.nvd.nist.gov/rest/json/cves/2.0?" + q
-
-    def get_page(start):
-        url = base + ("&startIndex=%d" % start if start else "")
-        last = None
-        for _ in range(2):
-            try:
-                return json.loads(http_get(url, 120).decode("utf-8"))
-            except Exception as e:
-                last = e
-                print("[재시도] NVD", e)
-                time.sleep(8)
-        raise last
-
-    # NVD 는 한 번에 최대 2000건만 주므로, 총 건수(totalResults)만큼 startIndex 로 이어서 모두 받음
-    data = get_page(0)
-    vulns = list(data.get("vulnerabilities", []))
-    total = int(data.get("totalResults") or len(vulns))
-    pages = 1
-    while len(vulns) < total and pages < 8:
-        time.sleep(7)        # 키 없는 NVD API 는 30초에 5회 제한
-        try:
-            more = get_page(len(vulns)).get("vulnerabilities", [])
-        except Exception as e:
-            print("[경고] NVD 다음 페이지 실패 (일부만 사용):", e)
-            break
-        if not more:
-            break
-        vulns += more
-        pages += 1
-    print("NVD: 전체", total, "건 중", len(vulns), "건 수신 (", pages, "페이지 )")
-    data = {"vulnerabilities": vulns}
-    found = {}
+def parse_nvd(data):
+    out = []
     for v in data.get("vulnerabilities", []):
         c = v.get("cve", {})
         if c.get("vulnStatus") == "Rejected":
             continue
-        score = best_score(c.get("metrics", {}))
         desc = clean(next((d["value"] for d in c.get("descriptions", []) if d.get("lang") == "en"), ""))
-        wl = watch_label(desc)
-        if score < (WATCH_MIN if wl else NVD_MIN):
+        if desc.upper().startswith("** REJECT"):
             continue
         atk, eff, lvl = classify(desc)
-        cid = c.get("id", "")
-        found[cid] = {"cve": cid, "score": score, "desc": desc[:110], "ts": nvd_ts(c.get("published", "")),
-                      "atk": atk, "eff": eff, "lvl": lvl, "cat": categorize(desc),
-                      "prod": guess_product(desc), "watch": wl}
-    items = sorted(found.values(), key=lambda x: (x["ts"], x["score"]), reverse=True)
-    cut = time.time() - 48 * 3600
-    _NVD_TOTAL = sum(1 for x in items if x["ts"] >= cut and x["score"] >= NVD_MIN)
-    _NVD_CRIT = sum(1 for x in items if x["ts"] >= cut and x["score"] >= CRIT_MIN)
-    _NVD_WATCH = sum(1 for x in items if x["ts"] >= cut and x["watch"])
-    # 주요 SW(Java, nginx 등)를 먼저 확보한 뒤 나머지를 최신순으로 채우고, 전체를 최신순으로 정렬
-    watch = [x for x in items if x["watch"]][:WATCH_MAX]
-    wids = set(x["cve"] for x in watch)
-    rest = [x for x in items if x["cve"] not in wids][:max(0, NVD_MAX - len(watch))]
-    out = sorted(watch + rest, key=lambda x: (x["ts"], x["score"]), reverse=True)[:NVD_MAX]
-    print("NVD: 조회", len(data.get("vulnerabilities", [])), "건 / 기준 통과", len(items),
-          "건 / 주요 SW", len(watch), "건")
+        tag, label, sol = match_product(desc)
+        out.append({"cve": c.get("id", ""), "score": best_score(c.get("metrics", {})), "desc": desc[:110],
+                    "ts": nvd_ts(c.get("published", "")), "atk": atk, "eff": eff, "lvl": lvl,
+                    "cat": categorize(desc), "prod": guess_product(desc),
+                    "tag": tag, "label": label, "sol": sol})
     return out
 
 
-def fetch_psirt():
-    items = parse_rss(CISCO_PSIRT, "Cisco")
+def nvd_window(hours, per_page=2000):
+    now = dt.datetime.now(dt.timezone.utc)
+    start = now - dt.timedelta(hours=hours)
+    return {"pubStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000"),
+            "pubEndDate": now.strftime("%Y-%m-%dT%H:%M:%S.000"),
+            "resultsPerPage": per_page}
+
+
+def pick_new(pool):
+    """신규 고위험 CVE: 점수 기준 이상, 취급 솔루션·관련 SW 건은 제외(영향 패널에서 보여줌), 최신순"""
+    good = [x for x in pool if x["score"] >= NVD_MIN and not x["tag"]]
+    good.sort(key=lambda x: (x["ts"], x["score"]), reverse=True)
+    return good[:NVD_MAX]
+
+
+def fetch_nvd_list(prev):
+    pst = prev.get("stats") or {}
+    crit2 = int(pst.get("crit2", 0) or 0)
+    crit_ts = int(pst.get("crit_ts", 0) or 0)
+    pool = None
+    if time.time() - crit_ts > CRIT_INTERVAL:
+        # 48시간 전체를 받아 Critical 건수를 새로 집계 (무거워서 일정 간격으로만 수행)
+        try:
+            pool = parse_nvd(nvd_get(nvd_window(48), 150))
+            crit2 = sum(1 for x in pool if x["score"] >= CRIT_MIN)
+            crit_ts = int(time.time())
+            print("NVD: 48시간 전체", len(pool), "건 / CVSS", CRIT_MIN, "이상", crit2, "건")
+        except Exception as e:
+            print("[실패] NVD 48시간 조회", e)
+            pool = None
+    if pool is None:
+        good = []
+        for h in NVD_WINDOWS:
+            pool = parse_nvd(nvd_get(nvd_window(h), 120))
+            good = pick_new(pool)
+            print("NVD: 최근", h, "시간", len(pool), "건 중 기준 통과", len(good), "건")
+            if len(good) >= NVD_MAX:
+                break
+    else:
+        good = pick_new(pool)
+    return {"nvd": good, "crit2": crit2, "crit_ts": crit_ts}
+
+
+def fetch_nvd_related(prev):
+    """NVD 를 제품 키워드로 검색해 취급 솔루션·관련 SW 취약점을 모음 (결과는 일정 시간 재사용)"""
+    old = prev.get("nvd_rel") or []
+    old_ts = int(prev.get("nvd_rel_ts", 0) or 0)
+    if old and time.time() - old_ts < REL_INTERVAL:
+        print("[재사용] NVD 제품 키워드 결과", len(old), "건")
+        return old, old_ts
+    found, ok = {}, 0
+    now = dt.datetime.now(dt.timezone.utc)
+    start = now - dt.timedelta(days=REL_DAYS)
+    for kw in REL_KEYWORDS:
+        try:
+            data = nvd_get({"keywordSearch": kw,
+                            "pubStartDate": start.strftime("%Y-%m-%dT%H:%M:%S.000"),
+                            "pubEndDate": now.strftime("%Y-%m-%dT%H:%M:%S.000"),
+                            "resultsPerPage": 500}, 60)
+            ok += 1
+        except Exception as e:
+            print("[실패] NVD 키워드", kw, e)
+            continue
+        for it in parse_nvd(data):
+            if it["tag"] and it["score"] >= REL_MIN:
+                found[it["cve"]] = it
+    if ok == 0:
+        if old:
+            return old, old_ts
+        raise RuntimeError("NVD 제품 키워드 조회 실패")
+    items = sorted(found.values(), key=lambda x: (x["ts"], x["score"]), reverse=True)
+    print("NVD 제품 키워드:", ok, "/", len(REL_KEYWORDS), "개 조회 /", len(items), "건 해당")
+    return items[:60], int(time.time())
+
+
+def job_nvd(prev):
+    out = {"nvd": None, "crit2": None, "crit_ts": None, "rel": None, "rel_ts": 0}
+    try:
+        out.update(fetch_nvd_list(prev))
+    except Exception as e:
+        print("[실패] NVD 신규 고위험", e)
+    try:
+        out["rel"], out["rel_ts"] = fetch_nvd_related(prev)
+    except Exception as e:
+        print("[실패] NVD 제품 키워드", e)
+    return out
+
+
+# ----------------------------- 취급 솔루션 영향 취약점 (KEV + NVD 키워드 + Cisco 권고) -----------------------------
+def kev_impacts():
+    kev = _KEV_CACHE
+    if not kev:
+        raise RuntimeError("KEV 데이터 없음")
+    cut = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=KEV_DAYS)).isoformat()
+    out = []
+    vulns = sorted(kev.get("vulnerabilities", []), key=lambda v: v.get("dateAdded", ""), reverse=True)
+    for v in vulns:
+        a = v.get("dateAdded", "")
+        if a < cut:
+            break
+        name = v.get("vulnerabilityName", "")
+        vendor = v.get("vendorProject", "")
+        product = v.get("product", "")
+        short = v.get("shortDescription", "")
+        tag, label, sol = match_product(" ".join([vendor, product, name, short]))
+        if not tag:
+            continue
+        atk, eff, lvl = classify(name, short)
+        try:
+            ts = int(dt.datetime.strptime(a, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc).timestamp())
+        except Exception:
+            ts = 0
+        out.append({"cve": v.get("cveID", ""), "title": (vendor + " " + product).strip(), "score": 0, "ts": ts,
+                    "tag": tag, "label": label, "sol": sol, "atk": atk, "eff": eff, "lvl": lvl,
+                    "exploited": True, "ransom": v.get("knownRansomwareCampaignUse", "") == "Known",
+                    "link": "", "sev": ""})
+    return out
+
+
+def build_impact(psirt, nvd_rel):
+    by = {}
+    for x in kev_impacts():
+        by[x["cve"]] = x
+    cut = time.time() - REL_DAYS * 86400
+    for n in nvd_rel or []:
+        if n.get("ts", 0) < cut:
+            continue
+        k = n["cve"]
+        if k in by:
+            by[k]["score"] = n["score"]
+            continue
+        by[k] = {"cve": k, "title": n.get("prod") or n.get("desc", "")[:50], "score": n["score"], "ts": n["ts"],
+                 "tag": n["tag"], "label": n["label"], "sol": n["sol"], "atk": n["atk"], "eff": n["eff"],
+                 "lvl": n["lvl"], "exploited": False, "ransom": False, "link": "", "sev": ""}
+    items = list(by.values())
+    pcut = time.time() - PSIRT_DAYS * 86400
+    for p in psirt or []:
+        if p.get("ts", 0) < pcut:
+            continue
+        items.append({"cve": "", "title": p.get("title", ""), "score": 0, "ts": p.get("ts", 0), "tag": "솔루션",
+                      "label": "Cisco", "sol": "Cisco 보안 패치", "atk": p.get("atk", ""), "eff": p.get("eff", ""),
+                      "lvl": p.get("lvl", 3), "exploited": False, "ransom": False, "link": p.get("link", ""),
+                      "sev": p.get("sev", "")})
     items.sort(key=lambda x: x["ts"], reverse=True)
-    return [psirt_item(x) for x in items[:6]]
+    return items[:IMPACT_MAX]
 
 
 # ----------------------------- 수집: KISA 보안공지 -----------------------------
@@ -609,7 +711,61 @@ def fetch_kisa():
     return out[:KISA_MAX]
 
 
-# ----------------------------- 수집: 국내(부산) 보안·IT 행사 -----------------------------
+# ----------------------------- 수집: 국내 보안·IT 행사 -----------------------------
+_DATE_RE = re.compile(r"(?:(20\d\d)\s*[.\-/년]\s*)?(\d{1,2})\s*[.\-/월]\s*(\d{1,2})\s*일?")
+
+
+def dates_in(s, year):
+    """문자열 안의 날짜(2026.12.5 / 12.5 / 12월 5일 등)를 순서대로 반환. 연도가 없으면 직전 연도 또는 올해를 사용"""
+    out, cur = [], year
+    for m in _DATE_RE.finditer(s):
+        if m.group(1):
+            cur = int(m.group(1))
+        try:
+            out.append(dt.date(cur, int(m.group(2)), int(m.group(3))))
+        except ValueError:
+            continue
+    return out
+
+
+def find_range(text, keys, today):
+    """본문에서 keys 뒤에 나오는 기간 (시작일, 종료일). 못 찾으면 None"""
+    for k in keys:
+        pos = 0
+        while True:
+            i = text.find(k, pos)
+            if i < 0:
+                break
+            pos = i + len(k)
+            seg = STOP_RE.split(text[pos: pos + 70])[0]
+            ds = dates_in(seg, today.year)
+            if ds:
+                s = ds[0]
+                e = ds[1] if len(ds) > 1 else ds[0]
+                if e < s:
+                    try:
+                        e = e.replace(year=e.year + 1)
+                    except ValueError:
+                        pass
+                return s, e
+    return None
+
+
+def title_end(title, today):
+    """제목의 '~12.5' 또는 '12.5까지' 형태에서 마감일을 찾음"""
+    i = title.find("~")
+    if i >= 0:
+        ds = dates_in(title[i + 1: i + 26], today.year)
+        if ds:
+            return ds[0]
+    m = re.search(r"([\d./\-년월일 ]{4,14})\s*까지", title)
+    if m:
+        ds = dates_in(m.group(1), today.year)
+        if ds:
+            return ds[-1]
+    return None
+
+
 def event_type(title, given=""):
     if given:
         return given
@@ -648,7 +804,7 @@ def is_target_title(title, href=""):
 
 
 def load_registered_events():
-    """events.json 에 직접 등록한 확정 일정 (지난 행사는 숨김)"""
+    """events.json 에 직접 등록한 확정 일정 (행사일 또는 신청 마감일이 지나면 숨김)"""
     today = dt.datetime.now(KST).date()
     out = []
     if not EVENTS_FILE.exists():
@@ -662,89 +818,39 @@ def load_registered_events():
         try:
             s = dt.date.fromisoformat(str(e["date"]))
             en = dt.date.fromisoformat(str(e.get("end") or e["date"]))
+            ae = dt.date.fromisoformat(str(e["apply_end"])) if e.get("apply_end") else None
         except Exception:
             print("[경고] events.json 날짜 형식 오류:", e)
             continue
-        if en < today:
+        if en < today or (ae and ae < today):
             continue
         title = e.get("title", "")
         out.append({"kind": "event", "type": event_type(title, e.get("type", "")),
                     "date": s.isoformat(), "end": en.isoformat(), "time": e.get("time", ""),
-                    "title": title, "place": e.get("place", ""), "link": e.get("link", "")})
+                    "title": title, "place": e.get("place", ""), "link": e.get("link", ""),
+                    "apply_end": ae.isoformat() if ae else ""})
     out.sort(key=lambda x: (x["date"], x["title"]))
     return out[:10]
 
 
-# 게시글 본문에서 신청기간 읽기 (예: 신청기간 2026.04.15(수) 09:00 ~ 2026.05.08(금) 18:00 까지)
-_D = r"(20\d\d)\s*[.\-/년]\s*(\d{1,2})\s*[.\-/월]\s*(\d{1,2})"
-_E = r"(?:(20\d\d)\s*[.\-/년]\s*)?(?:(\d{1,2})\s*[.\-/월]\s*)?(\d{1,2})(?![\d:]|\s*:)"
-_RNG = r"[^~∼～–]{0,40}?[~∼～–]\s*"
-APPLY_KW = r"(?:신청|접수|모집|등록|응모|지원|참가\s*신청|참가\s*등록)\s*(?:기간|일정|기한)"
-APPLY_RANGE_RE = re.compile(APPLY_KW + r"[^0-9~∼～]{0,20}" + _D + _RNG + _E)
-APPLY_UNTIL_RE = re.compile(APPLY_KW + r"[^0-9~∼～]{0,20}[~∼～]\s*" + _D)
-APPLY_SINGLE_RE = re.compile(r"(?:접수|신청|모집)\s*마감(?:일|일자)?\s*[:：]?\s*" + _D)
-APPLY_DAY_RE = re.compile(APPLY_KW + r"[^0-9~∼～]{0,20}" + _D + r"[^~∼～–]{0,25}?\d{1,2}:\d{2}\s*[~∼～–]\s*\d{1,2}:\d{2}")   # 하루짜리: 2026.11.01 09:00 ~ 18:00
-EVENT_DATE_RE = re.compile(r"(?:행사\s*일시|개최\s*일시|교육\s*일시|교육\s*일정|교육\s*기간|행사\s*일정|개최\s*일정|일\s*시)\s*[:：]?[^0-9]{0,6}"
-                           + _D + r"(?:" + _RNG + _E + r")?")
-
-
-def _end_date(sy, sm, sd, ey, em, ed):
-    """시작일과 (생략될 수 있는) 종료일 표기를 합쳐 종료 날짜 계산. 예: 2026.8.4 ~ 8.19 -> 2026-08-19"""
-    try:
-        start = dt.date(int(sy), int(sm), int(sd))
-        end = dt.date(int(ey) if ey else start.year, int(em) if em else start.month, int(ed) if ed else start.day)
-        if not ey and end < start:           # 12.20 ~ 1.5 처럼 해가 바뀌는 경우
-            end = end.replace(year=end.year + 1)
-        return end
-    except ValueError:
-        return None
-
-
-def read_deadline(text, today):
-    """게시글 본문에서 (신청 마감일 'YYYY-MM-DD' 또는 '', 이미 끝났는지) 를 돌려줌.
-    신청기간이 없으면 행사·교육 일시로 판단하고, 아무것도 못 찾으면 ('', False) 로 그대로 둠."""
-    ends = []
-    for m in APPLY_RANGE_RE.finditer(text):
-        e = _end_date(*m.groups())
-        if e:
-            ends.append(e)
-    for rx in (APPLY_UNTIL_RE, APPLY_SINGLE_RE, APPLY_DAY_RE):
-        for m in rx.finditer(text):
-            try:
-                ends.append(dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3))))
-            except ValueError:
-                pass
-    if ends:
-        until = max(ends)               # 기간이 여러 개면 가장 늦은 마감일 기준
-        return until.isoformat(), until < today
-    evs = []
-    for m in EVENT_DATE_RE.finditer(text):
-        e = _end_date(*m.groups())
-        if e:
-            evs.append(e)
-    if evs and max(evs) < today:
-        return "", True
-    return "", False
-
-
-def check_board(b):
-    """게시글 본문을 읽어 신청 마감일(until)을 채우고, 신청기간이 끝난 공고면 True. 읽지 못하면 False(그대로 표시)"""
-    try:
-        pu = urllib.parse.urlparse(b["link"])
-        page = fetch_html(b["link"], pu.scheme + "://" + pu.netloc, 15)
-    except Exception as e:
-        print("[경고] 게시글 확인 실패", b["link"][-40:], str(e)[:50])
-        return False
+def read_detail(it, site, today):
+    """공고 상세 페이지를 열어 신청(접수) 기간과 행사 일정을 찾음"""
+    page = fetch_html(it["link"], site["domain"], 8)
     page = re.sub(r"(?is)<(script|style).*?</\1>", " ", page)
-    until, expired = read_deadline(clean(page), dt.datetime.now(KST).date())
-    if until:
-        b["until"] = until
-    return expired
+    text = clean(re.sub(r"(?i)<br\s*/?>|</(?:p|div|li|tr|td|th)>", " ", page))[:8000]
+    ap = find_range(text, APPLY_KEYS, today)
+    if ap:
+        it["apply_end"] = ap[1].isoformat()
+    ev = find_range(text, EVENT_KEYS, today)
+    if ev:
+        it["event_date"] = ev[0].isoformat()
+        it["event_end"] = ev[1].isoformat()
 
 
 def scrape_site(site):
     """기관 게시판 목록에서 게시글 링크(require_param 포함)를 찾아 IT·AI·보안 교육/공고만 추림"""
-    page = fetch_html(site["url"], site["domain"], 15)
+    page = fetch_html(site["url"], site["domain"], 10)
+    today = dt.datetime.now(KST).date()
     out, seen = [], set()
     for m in A_RE.finditer(page):
         hm = HREF_RE.search(m.group(1))
@@ -766,10 +872,19 @@ def scrape_site(site):
         dm = DATE_RE.search(page[m.end(): m.end() + 500])
         if dm:
             posted = "%s-%02d-%02d" % (dm.group(1), int(dm.group(2)), int(dm.group(3)))
+        te = title_end(title, today)
         out.append({"kind": "board", "site": site["name"].split("_")[0], "type": event_type(title),
                     "sec": is_sec(title), "title": title,
-                    "link": urllib.parse.urljoin(site["url"], href), "posted": posted})
-    return out[:6]
+                    "link": urllib.parse.urljoin(site["url"], href), "posted": posted,
+                    "apply_end": te.isoformat() if te else ""})
+        if len(out) >= 5:
+            break
+    for it in out:
+        try:
+            read_detail(it, site, today)
+        except Exception as e:
+            print("[참고] 상세 확인 실패", it["title"][:20], e)
+    return out
 
 
 def fetch_bexco():
@@ -811,55 +926,71 @@ def fetch_bexco():
     return out[:6]
 
 
-def fetch_events():
-    EV_LOG[:] = []
-    reg = load_registered_events()
-
-    bex = []
-    try:
-        bex = fetch_bexco()
-        print("[수집] 벡스코", len(bex), "건")
-    except Exception as e:
-        print("[실패] 벡스코", e)
-
-    boards, ok_sites = [], 0
-    for s in TARGET_SITES:
+def scrape_all_events():
+    bex, boards, ok = [], [], 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        fb = ex.submit(fetch_bexco)
+        fs = [(s, ex.submit(scrape_site, s)) for s in TARGET_SITES]
         try:
-            got = scrape_site(s)
-            ok_sites += 1
-            print("[수집]", s["name"], len(got), "건")
-            boards += got
+            bex = fb.result()
+            print("[수집] 벡스코", len(bex), "건")
         except Exception as e:
-            print("[실패]", s["name"], e)
-        time.sleep(1.2)
-
-    cutoff = (dt.datetime.now(KST).date() - dt.timedelta(days=60)).isoformat()
+            print("[실패] 벡스코", e)
+        for s, f in fs:
+            try:
+                got = f.result()
+                ok += 1
+                print("[수집]", s["name"], len(got), "건")
+                boards += got
+            except Exception as e:
+                print("[실패]", s["name"], e)
     boards.sort(key=lambda x: x["posted"], reverse=True)      # 게시일 최신순 (게시일 없는 항목은 뒤)
     boards.sort(key=lambda x: not x["sec"])                    # 보안 관련 공고를 앞으로 (순서 유지)
-    seen, uniq = set(), []
+    return {"ts": int(time.time()), "bex": bex, "boards": boards, "ok": ok, "total": len(TARGET_SITES)}
+
+
+def open_boards(boards, today):
+    """신청 마감·행사일이 지난 공고와 너무 오래된 공고를 제외"""
+    t = today.isoformat()
+    cutoff = (today - dt.timedelta(days=BOARD_AGE_DAYS)).isoformat()
+    seen, out = set(), []
     for b in boards:
+        if b.get("apply_end") and b["apply_end"] < t:
+            continue
+        if b.get("event_end") and b["event_end"] < t:
+            continue
+        if not b.get("apply_end") and b.get("posted") and b["posted"] < cutoff:
+            continue
         key = re.sub(r"\W", "", b["title"])[:30]
-        if key in seen or (b["posted"] and b["posted"] < cutoff):
+        if key in seen:
             continue
         seen.add(key)
-        uniq.append(b)
-    kept, dropped, t0 = [], 0, time.time()
-    for b in uniq[:14]:
-        if time.time() - t0 < 90 and check_board(b):     # 신청기간이 끝난 공고는 제외 (확인에 90초 이상 걸리면 나머지는 그대로)
-            dropped += 1
-            continue
-        kept.append(b)
-        time.sleep(0.5)
-    boards = kept[:10]
+        out.append(b)
+    return out[:10]
 
-    EV_LOG.extend(["직접등록 %d건" % len(reg), "벡스코 %d건" % len(bex),
-                   "기관 게시판 %d건 (%d곳 중 %d곳 응답)" % (len(boards), len(TARGET_SITES), ok_sites)])
-    if dropped:
-        EV_LOG.append("신청기간 종료로 제외 %d건" % dropped)
-    if ok_sites == 0:
-        EV_LOG.append("기관 사이트 접속 실패(해외 서버 차단 가능)")
-    print("행사:", " / ".join(EV_LOG))
-    return reg + bex + boards
+
+def fetch_events(prev):
+    today = dt.datetime.now(KST).date()
+    reg = load_registered_events()
+    old = prev.get("ev_cache") or {}
+    if old.get("boards") is not None and time.time() - old.get("ts", 0) < EVENTS_INTERVAL:
+        cache = old
+        print("[재사용] 행사 수집 결과 (", int((time.time() - old.get("ts", 0)) / 60), "분 전 수집)")
+    else:
+        cache = scrape_all_events()
+        if cache["ok"] == 0 and old.get("boards") is not None:
+            cache = old                                       # 전부 실패하면 이전 결과를 유지하고 다음에 다시 시도
+    bex = [b for b in cache.get("bex", []) if b.get("end", "") >= today.isoformat()]
+    boards = open_boards(cache.get("boards", []), today)
+    stamp = dt.datetime.fromtimestamp(cache.get("ts", 0), KST).strftime("%m/%d %H:%M") if cache.get("ts") else "-"
+    log = ["직접등록 %d건" % len(reg), "벡스코 %d건" % len(bex),
+           "기관 게시판 %d건 (%d곳 중 %d곳 응답)" % (len(boards), cache.get("total", len(TARGET_SITES)),
+                                                   cache.get("ok", 0)),
+           "수집 %s" % stamp]
+    if cache.get("ok", 0) == 0:
+        log.append("기관 사이트 접속 실패(해외 서버 차단 가능)")
+    print("행사:", " / ".join(log))
+    return reg + bex + boards, cache, log
 
 
 # ----------------------------- 수집: 날씨 (부산·서울) -----------------------------
@@ -896,37 +1027,31 @@ def fetch_weather():
 
 
 # ----------------------------- 통계 (위협 수준) -----------------------------
-def build_stats(psirt, prev_nvd=0, prev_crit=0, prev_watch=0):
+def build_stats(psirt, impact, crit2, crit_ts):
     kev = _KEV_CACHE
     if not kev:
         raise RuntimeError("KEV 데이터 없음")
     # CISA 등재일은 미국 기준이라 UTC 날짜를 기준으로 계산
     anchor = dt.datetime.now(dt.timezone.utc).date()
-    s7 = (anchor - dt.timedelta(days=6)).isoformat()
     s1 = (anchor - dt.timedelta(days=1)).isoformat()
-
-    new2, ours7_ids = 0, []
-    vulns = sorted(kev.get("vulnerabilities", []), key=lambda v: v.get("dateAdded", ""), reverse=True)
-    for v in vulns:
-        a = v.get("dateAdded", "")
-        if a < s7:
-            break
-        if a >= s1:
-            new2 += 1
-        if any(k in v.get("vendorProject", "").lower() for k in OUR_VENDORS):
-            ours7_ids.append(v.get("cveID", ""))
+    new2 = sum(1 for v in kev.get("vulnerabilities", []) if v.get("dateAdded", "") >= s1)
 
     now = time.time()
+    imp7 = [x for x in impact if x.get("ts", 0) >= now - 7 * 86400]
+    imp7.sort(key=lambda x: (not x.get("exploited"), -x.get("ts", 0)))
+    exp7 = sum(1 for x in imp7 if x.get("exploited"))
+    ids = [(x.get("cve") or x.get("label", "")) for x in imp7][:2]
+
     psirt_hi = any(p.get("sev") in ("치명", "높음") and now - p.get("ts", 0) <= 86400 for p in (psirt or []))
-    nvd = _NVD_TOTAL if _NVD_TOTAL is not None else prev_nvd
-    crit = _NVD_CRIT if _NVD_CRIT is not None else prev_crit
-    watch = _NVD_WATCH if _NVD_WATCH is not None else prev_watch
-    crit_pts = next((pts for n, pts in CRIT_TIERS if crit >= n), 0)
-    score = min(new2, 8) + 3 * min(len(ours7_ids), 2) + crit_pts + (3 if psirt_hi else 0)
-    print("[통계] 최근 2일 Critical(9.0+)", crit, "건 / 주요 SW", watch, "건 / Critical 가산점", crit_pts)
+    crit_pts = 0
+    for limit, pts in CRIT_STEPS:
+        if crit2 >= limit:
+            crit_pts = pts
+            break
+    score = min(new2, 6) + crit_pts + 3 * min(exp7, 2) + (3 if psirt_hi else 0)
     level = "경계" if score >= THREAT_HIGH else ("주의" if score >= THREAT_MID else "안정")
-    return {"new2": new2, "ours7": len(ours7_ids), "ours7_ids": ours7_ids[:3],
-            "nvd": nvd, "crit": crit, "watch": watch, "score": score, "level": level}
+    return {"new2": new2, "crit2": crit2, "crit_ts": crit_ts, "imp7": len(imp7), "imp_ids": ids,
+            "score": score, "level": level}
 
 
 # ----------------------------- 실행 -----------------------------
@@ -944,34 +1069,86 @@ def load_prev():
 
 
 def main():
+    t0 = time.time()
     prev = load_prev()
     data = {"generated": int(time.time()), "errors": []}
-    jobs = (("news", fetch_news, []), ("kev", fetch_kev, []), ("nvd", fetch_nvd, []),
-            ("psirt", fetch_psirt, []), ("kisa", fetch_kisa, []), ("events", fetch_events, []),
-            ("weather", fetch_weather, {}))
-    for key, fn, empty in jobs:
-        try:
-            data[key] = fn()
-            print("[성공]", key)
-        except Exception as e:
-            print("[실패]", key, e)
-            data["errors"].append(key)
-            data[key] = prev.get(key, empty)
-    data["ev_log"] = list(EV_LOG) if "events" not in data["errors"] else prev.get("ev_log", [])
+
+    kev_ok = True
     try:
-        ps = prev.get("stats") or {}
-        data["stats"] = build_stats(data.get("psirt", []), ps.get("nvd", 0), ps.get("crit", 0), ps.get("watch", 0))
+        load_kev()
+        print("[성공] kev")
+    except Exception as e:
+        kev_ok = False
+        print("[실패] kev", e)
+        data["errors"].append("kev")
+
+    res = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = {
+            "news": ex.submit(fetch_news),
+            "psirt": ex.submit(fetch_psirt),
+            "kisa": ex.submit(fetch_kisa),
+            "events": ex.submit(fetch_events, prev),
+            "weather": ex.submit(fetch_weather),
+            "nvd": ex.submit(job_nvd, prev),
+        }
+        for key, f in futs.items():
+            try:
+                res[key] = f.result(timeout=480)
+                print("[성공]", key)
+            except Exception as e:
+                print("[실패]", key, e)
+                data["errors"].append(key)
+                res[key] = None
+
+    for key, empty in (("news", []), ("psirt", []), ("kisa", []), ("weather", {})):
+        data[key] = res[key] if res.get(key) is not None else prev.get(key, empty)
+
+    if res.get("events") is not None:
+        data["events"], data["ev_cache"], data["ev_log"] = res["events"]
+    else:
+        data["events"] = prev.get("events", [])
+        data["ev_cache"] = prev.get("ev_cache", {})
+        data["ev_log"] = prev.get("ev_log", [])
+
+    pst = prev.get("stats") or {}
+    crit2, crit_ts = int(pst.get("crit2", 0) or 0), int(pst.get("crit_ts", 0) or 0)
+    nres = res.get("nvd") or {}
+    if nres.get("nvd") is not None:
+        data["nvd"] = nres["nvd"]
+        crit2, crit_ts = nres["crit2"], nres["crit_ts"]
+    else:
+        data["nvd"] = prev.get("nvd", [])
+        data["errors"].append("nvd")
+    if nres.get("rel") is not None:
+        data["nvd_rel"], data["nvd_rel_ts"] = nres["rel"], nres["rel_ts"]
+    else:
+        data["nvd_rel"], data["nvd_rel_ts"] = prev.get("nvd_rel", []), prev.get("nvd_rel_ts", 0)
+
+    try:
+        if not kev_ok:
+            raise RuntimeError("KEV 없음")
+        data["impact"] = build_impact(data.get("psirt", []), data.get("nvd_rel", []))
+        print("[성공] impact", len(data["impact"]), "건")
+    except Exception as e:
+        print("[실패] impact", e)
+        data["errors"].append("impact")
+        data["impact"] = prev.get("impact", [])
+
+    try:
+        data["stats"] = build_stats(data.get("psirt", []), data.get("impact", []), crit2, crit_ts)
         print("[성공] stats 위협수준:", data["stats"]["level"], "점수:", data["stats"]["score"])
     except Exception as e:
         print("[실패] stats", e)
         data["errors"].append("stats")
         data["stats"] = prev.get("stats", {})
+
     OUT.mkdir(exist_ok=True)
     (OUT / "data.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     (OUT / "index.html").write_text(INDEX_HTML.replace("__AUTO__", json.dumps(AUTO)), encoding="utf-8")
     (OUT / ".nojekyll").write_text("", encoding="utf-8")
-    print("완료:", len(data["news"]), "news,", len(data["kev"]), "kev,", len(data["nvd"]), "nvd,",
-          len(data["kisa"]), "kisa,", len(data["events"]), "events")
+    print("완료:", len(data["news"]), "news,", len(data["impact"]), "impact,", len(data["nvd"]), "nvd,",
+          len(data["kisa"]), "kisa,", len(data["events"]), "events / 소요", int(time.time() - t0), "초")
 
 
 # ----------------------------- 화면 (TV 브라우저 호환을 위해 단순 문법 사용) -----------------------------
@@ -1009,8 +1186,8 @@ html,body{width:100%;height:100%;background:#050A16;overflow:hidden;font-family:
 #clock{font-size:60px;font-weight:900;color:#22D3EE;line-height:60px;letter-spacing:-2px}
 #date{font-size:22px;font-weight:700;line-height:28px}
 /* 상태 바 */
-#status{display:flex;align-items:center;padding:6px 12px}
-.chip{display:flex;align-items:baseline;font-size:20px;font-weight:700;padding:4px 12px;border-radius:12px;background:rgba(255,255,255,.08);margin-right:12px;white-space:nowrap}
+#status{display:flex;align-items:center;padding:6px 18px}
+.chip{display:flex;align-items:baseline;font-size:20px;font-weight:700;padding:4px 16px;border-radius:12px;background:rgba(255,255,255,.08);margin-right:22px;white-space:nowrap}
 .chip b{font-size:30px;font-weight:900;margin-left:8px}
 .chip small{font-size:13px;margin-left:8px;opacity:.7;font-weight:500}
 .chip.lv0{background:#34D399;color:#04281c}
@@ -1018,10 +1195,10 @@ html,body{width:100%;height:100%;background:#050A16;overflow:hidden;font-family:
 .chip.lv2{background:#F97316;color:#111}
 #stats{display:flex;flex:1;justify-content:space-between}
 .st{display:flex;align-items:baseline;white-space:nowrap}
-.st .lb{font-size:14px;color:#9FB4CE;margin-right:4px}
-.st b{font-size:30px;font-weight:900;color:#22D3EE;line-height:1}
-.st em{font-style:normal;font-size:14px;color:#9FB4CE;margin-left:2px}
-.st .cid{font-family:Consolas,monospace;font-size:13px;color:#F97316;margin-left:6px;max-width:130px;overflow:hidden;text-overflow:ellipsis}
+.st .lb{font-size:17px;color:#9FB4CE;margin-right:8px}
+.st b{font-size:38px;font-weight:900;color:#22D3EE;line-height:1}
+.st em{font-style:normal;font-size:17px;color:#9FB4CE;margin-left:3px}
+.st .cid{font-family:Consolas,monospace;font-size:15px;color:#F97316;margin-left:8px}
 /* 날씨 */
 #wx{display:grid;grid-template-columns:280px 1fr;column-gap:18px;padding:12px 18px}
 .now{border-right:1px solid rgba(34,211,238,.18);padding-right:14px}
@@ -1046,8 +1223,8 @@ html,body{width:100%;height:100%;background:#050A16;overflow:hidden;font-family:
 .src{font-size:17px;font-weight:700;text-align:center;border-radius:8px;padding:4px 0;background:rgba(34,211,238,.15);color:#22D3EE}
 .t{font-size:25px;font-weight:700;line-height:1.28;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .ago{font-size:17px;color:#7C93B2;text-align:right}
-/* 긴급 취약점 */
-.kev{display:grid;grid-template-columns:215px 1fr 120px;column-gap:12px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.07)}
+/* 취급 솔루션 영향 취약점 */
+.kev{display:grid;grid-template-columns:215px 1fr 100px;column-gap:12px;align-items:center;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.07)}
 .kev:last-child{border-bottom:0}
 .cve{font-family:Consolas,monospace;font-size:23px;font-weight:700;color:#22D3EE}
 .kev .a{font-size:24px;font-weight:700;line-height:30px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1055,10 +1232,12 @@ html,body{width:100%;height:100%;background:#050A16;overflow:hidden;font-family:
 .due{font-size:17px;text-align:right;color:#F97316;font-weight:700}
 .tag{display:inline-block;font-size:15px;font-weight:900;padding:1px 8px;border-radius:6px;margin-right:8px;vertical-align:middle}
 .tag.our{background:#F97316;color:#111}
+.tag.rel{background:#A78BFA;color:#111}
 .tag.rw{background:#EF4444;color:#fff}
 .atk{display:inline-block;font-size:17px;font-weight:900;padding:1px 9px;border-radius:6px;margin-right:8px;vertical-align:middle;line-height:22px}
 .l1{background:#EF4444;color:#fff}.l2{background:#F97316;color:#111}.l3{background:#FACC15;color:#111}
 .sol{color:#22D3EE;font-weight:700}
+.scb{display:inline-block;min-width:54px;text-align:center;border-radius:6px;padding:0 6px;font-size:19px;font-weight:900;line-height:26px}
 /* 신규 고위험 CVE (NVD) */
 a.nv,div.nv{display:block;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.07)}
 .nv:last-child{border-bottom:0}
@@ -1068,7 +1247,6 @@ a.nv,div.nv{display:block;padding:4px 0;border-bottom:1px solid rgba(255,255,255
 .nvd2{margin-left:auto;font-size:15px;color:#7C93B2;white-space:nowrap}
 .nv2{font-size:17px;line-height:22px;color:#C7D6EA;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sc9{background:#EF4444;color:#fff}.sc7{background:#F97316;color:#111}
-.tgW{background:#A78BFA;color:#111}
 /* 두 칸 (Cisco 권고 + KISA 보안공지) */
 .two{display:grid;grid-template-columns:1fr 1fr;column-gap:14px}
 .two .panel{padding:14px 18px}
@@ -1146,8 +1324,7 @@ a.lk:hover,a.lk:focus{outline:2px solid #22D3EE;outline-offset:2px;border-radius
     <div id="stats">
       <div class="st"><span class="lb">신규 악용(2일)</span><b id="c1">0</b><em>건</em></div>
       <div class="st"><span class="lb">Critical 9.0+(2일)</span><b id="c2">0</b><em>건</em></div>
-      <div class="st"><span class="lb">주요 SW(2일)</span><b id="c4">0</b><em>건</em></div>
-      <div class="st"><span class="lb">취급 제품(7일)</span><b id="c3">0</b><em>건</em><span class="cid" id="c3id"></span></div>
+      <div class="st"><span class="lb">취급 솔루션 영향(7일)</span><b id="c3">0</b><em>건</em><span class="cid" id="c3id"></span></div>
     </div>
   </div>
 
@@ -1160,13 +1337,13 @@ a.lk:hover,a.lk:focus{outline:2px solid #22D3EE;outline-offset:2px;border-radius
   </div>
 
   <div class="panel">
-    <div class="hd"><div class="ttl">긴급 취약점<small>실제 공격에 악용 중 · 위험 유형과 우리 대응 솔루션</small></div>
-      <div class="pg"><button class="pb" onclick="nav('kev',-1)">&lsaquo;</button><span class="pd" id="d-kev"></span><button class="pb" onclick="nav('kev',1)">&rsaquo;</button></div></div>
-    <div id="kev" class="fade"></div>
+    <div class="hd"><div class="ttl">취급 솔루션 영향 취약점<small>솔루션 자체 + 관련 SW·개발 서비스</small></div>
+      <div class="pg"><button class="pb" onclick="nav('impact',-1)">&lsaquo;</button><span class="pd" id="d-impact"></span><button class="pb" onclick="nav('impact',1)">&rsaquo;</button></div></div>
+    <div id="impact" class="fade"></div>
   </div>
 
   <div class="panel">
-    <div class="hd"><div class="ttl">신규 고위험 CVE<small>NVD · CVSS 8.0 이상 + 주요 SW(Java·nginx 등) · 최신순 20건</small></div>
+    <div class="hd"><div class="ttl">신규 고위험 CVE<small>NVD · CVSS 8.0+ · 최신 20건 · 취급 솔루션 건 제외</small></div>
       <div class="pg"><button class="pb" onclick="nav('nvd',-1)">&lsaquo;</button><span class="pd" id="d-nvd"></span><button class="pb" onclick="nav('nvd',1)">&rsaquo;</button></div></div>
     <div id="nvd" class="fade"></div>
   </div>
@@ -1185,7 +1362,7 @@ a.lk:hover,a.lk:focus{outline:2px solid #22D3EE;outline-offset:2px;border-radius
   </div>
 
   <div class="panel">
-    <div class="hd"><div class="ttl">국내 보안 행사<small>IT·AI·보안 교육/세미나 · 벡스코·부산 기관 공고</small></div>
+    <div class="hd"><div class="ttl">국내 보안 행사<small>IT·AI·보안 교육/세미나 · 신청 마감 항목 제외</small></div>
       <div class="pg"><button class="pb" onclick="nav('events',-1)">&lsaquo;</button><span class="pd" id="d-events"></span><button class="pb" onclick="nav('events',1)">&rsaquo;</button></div></div>
     <div id="events" class="fade"></div>
   </div>
@@ -1216,7 +1393,7 @@ function tick(){
  $('clock').textContent=pad(d.getHours())+':'+pad(d.getMinutes());
  $('date').textContent=d.getFullYear()+'.'+pad(d.getMonth()+1)+'.'+pad(d.getDate())+' ('+DAYS[d.getDay()]+')';
  if(DATA){var m=Math.floor((d.getTime()/1000-DATA.generated)/60),el=$('upd');
-  if(m>60){el.innerHTML='<span class="bad">갱신 지연 ('+m+'분 전 데이터)</span>'}
+  if(m>40){el.innerHTML='<span class="bad">갱신 지연 ('+m+'분 전 데이터)</span>'}
   else{el.textContent='마지막 갱신 '+(m<1?'방금':m+'분 전')+(DATA.errors&&DATA.errors.length?' (일부 수집 실패: '+DATA.errors.join(', ')+')':'')}}
 }
 function ago(ts){if(!ts)return '';var m=Math.floor((Date.now()/1000-ts)/60);if(m<60)return Math.max(m,1)+'분 전';var h=Math.floor(m/60);return h<24?h+'시간 전':Math.floor(h/24)+'일 전'}
@@ -1262,15 +1439,15 @@ function wxnav(d){
  WXI=(WXI+d+L.length)%L.length;
  renderWx(DATA.weather)}
 
-/* ---------- 버튼·드래그 넘김 패널 (뉴스 · 긴급 취약점 · 신규 CVE · Cisco · KISA · 국내 행사) ---------- */
-var LIST={news:[],kev:[],nvd:[],psirt:[],kisa:[],events:[]};
-var PER={news:3,kev:3,nvd:3,psirt:3,kisa:2,events:2};
-var MAXP={news:4,kev:3,nvd:7,psirt:2,kisa:6,events:8};
-var PAGE={news:0,kev:0,nvd:0,psirt:0,kisa:0,events:0};
+/* ---------- 버튼·드래그 넘김 패널 ---------- */
+var LIST={news:[],impact:[],nvd:[],psirt:[],kisa:[],events:[]};
+var PER={news:3,impact:3,nvd:3,psirt:3,kisa:2,events:2};
+var MAXP={news:4,impact:5,nvd:7,psirt:2,kisa:6,events:8};
+var PAGE={news:0,impact:0,nvd:0,psirt:0,kisa:0,events:0};
 var EMPTY={
  news:'<div class="empty">뉴스 데이터 없음</div>',
- kev:'<div class="empty">KEV 데이터 없음</div>',
- nvd:'<div class="empty">최근 며칠간 기준을 넘는 신규 CVE 없음</div>',
+ impact:'<div class="empty">최근 기간에 취급 솔루션에 영향을 주는 취약점이 확인되지 않았습니다.<br><span style="font-size:16px">국내 솔루션 자체 취약점은 공개 DB에 거의 올라오지 않으니, 제조사 공지도 함께 확인하세요.</span></div>',
+ nvd:'<div class="empty">최근 기간에 기준을 넘는 신규 CVE 없음</div>',
  psirt:'<div class="empty">Cisco 권고 데이터 없음</div>',
  kisa:'<div class="empty">KISA 보안공지를 불러오지 못했습니다</div>',
  events:'<div class="empty">표시할 국내 보안 행사가 없습니다</div>'};
@@ -1278,18 +1455,34 @@ var SUPPRESS=0;
 function evHtml(e){
  var ts=todayStr(),tn=dnum(ts),t=esc(e.type||'행사');
  if(e.kind=='board'){
-  return A('ev',e.link,'<div class="evm"><div class="evl"><span class="tg tgS">'+esc(e.site)+'</span>'+(e.sec?'<span class="tg tgE">보안</span>':'')+'<span class="tg tgN">'+t+'</span></div><div class="tt2">'+esc(e.title)+'</div><div class="pl">'+(e.posted?esc(e.posted)+' 게시':'게시일 미확인')+(e.until?' · 신청 ~ '+md(e.until):' · 일정은 원문에서 확인')+'</div></div><span class="bd nw">공고</span>')}
+  var info=[],bdt='공고',bcl=' nw';
+  if(e.apply_end){var df=dnum(e.apply_end)-tn;info.push('신청 ~'+md(e.apply_end));if(df>=0){bdt='D-'+df;bcl=df<=3?' hot':(df<=7?' soon':'')}}
+  if(e.event_date)info.push('일정 '+md(e.event_date)+(e.event_end&&e.event_end!=e.event_date?'~'+md(e.event_end):''));
+  if(!info.length)info.push((e.posted?esc(e.posted)+' 게시':'게시일 미확인')+' · 일정은 원문에서 확인');
+  return A('ev',e.link,'<div class="evm"><div class="evl"><span class="tg tgS">'+esc(e.site)+'</span>'+(e.sec?'<span class="tg tgE">보안</span>':'')+'<span class="tg tgN">'+t+'</span></div><div class="tt2">'+esc(e.title)+'</div><div class="pl">'+info.join(' · ')+'</div></div><span class="bd'+bcl+'">'+bdt+'</span>')}
  var sd=dnum(e.date),ed=dnum(e.end),bd,bc='';
  if(tn>=sd&&tn<=ed){bd=(sd==ed)?'오늘':'진행중';bc=' hot'}
- else{var df=sd-tn;bd='D-'+df;if(df<=7)bc=' soon'}
+ else{var df2=sd-tn;bd='D-'+df2;if(df2<=7)bc=' soon'}
  var dtx=md(e.date)+(e.end!=e.date?' ~ '+md(e.end):'')+(e.time?' '+esc(e.time):'');
  var tag=(e.kind=='bexco')?'<span class="tg tgE">벡스코</span><span class="tg tgN">'+t+'</span>':'<span class="tg tgN">'+t+'</span>';
- return A('ev',e.link,'<div class="evm"><div class="evl"><span class="dt">'+dtx+'</span>'+tag+'</div><div class="tt2">'+esc(e.title)+'</div>'+(e.place?'<div class="pl">'+esc(e.place)+'</div>':'')+'</div><span class="bd'+bc+'">'+bd+'</span>')}
+ var pl=(e.place?esc(e.place):'')+(e.apply_end?(e.place?' · ':'')+'신청 ~'+md(e.apply_end):'');
+ return A('ev',e.link,'<div class="evm"><div class="evl"><span class="dt">'+dtx+'</span>'+tag+'</div><div class="tt2">'+esc(e.title)+'</div>'+(pl?'<div class="pl">'+pl+'</div>':'')+'</div><span class="bd'+bc+'">'+bd+'</span>')}
+function impHtml(v){
+ var url=v.cve?NVD+v.cve:(v.link||'');
+ var left=v.cve?'<div class="cve">'+esc(v.cve)+'</div>':'<div class="cve" style="font-size:19px;color:#9FB4CE">Cisco 권고</div>';
+ var chip=v.tag=='솔루션'?'<span class="tag our">'+esc(v.label)+'</span>':'<span class="tag rel">'+esc(v.label)+'</span>';
+ var d=v.ts?new Date(v.ts*1000):null,dd=d?pad(d.getMonth()+1)+'/'+pad(d.getDate()):'';
+ var right;
+ if(v.exploited)right='<div class="due">악용 중</div>';
+ else if(v.score)right='<div style="text-align:right"><span class="scb '+(v.score>=9?'sc9':'sc7')+'">'+v.score+'</span></div>';
+ else if(v.sev)right='<div style="text-align:right"><span class="atk '+(v.sev=='치명'||v.sev=='높음'?'l1':'l3')+'" style="margin:0">'+esc(v.sev)+'</span></div>';
+ else right='<div class="due" style="color:#7C93B2">'+dd+'</div>';
+ return A('kev',url,left+'<div><div class="a">'+chip+(v.ransom?'<span class="tag rw">랜섬웨어</span>':'')+'<span class="atk l'+(v.lvl||3)+'">'+esc(v.atk)+'</span>'+esc(v.title)+'</div><div class="b">'+esc(dd)+' · '+esc(v.eff)+' <span class="sol">→ '+esc(v.sol)+'</span></div></div>'+right)}
 var RENDER={
  news:function(n){return A('row',n.link,'<span class="src">'+esc(n.src)+'</span><div class="t">'+esc(n.title)+'</div><span class="ago">'+ago(n.ts)+'</span>')},
- kev:function(v){return A('kev',NVD+v.cve,'<div class="cve">'+esc(v.cve)+'</div><div><div class="a">'+(v.ours?'<span class="tag our">취급</span>':'')+(v.ransom?'<span class="tag rw">랜섬웨어</span>':'')+'<span class="atk l'+(v.lvl||3)+'">'+esc(v.atk)+'</span>'+esc(v.vendor)+' '+esc(v.product)+'</div><div class="b">'+esc(v.cat)+' · '+esc(v.eff)+' <span class="sol">→ '+esc(v.sol)+'</span></div></div><div class="due">조치 '+esc(String(v.due).slice(5))+'</div>')},
+ impact:impHtml,
  nvd:function(n){var dd=new Date((n.ts||0)*1000);
-  return A('nv',NVD+n.cve,'<div class="nv1"><b class="'+(n.score>=9?'sc9':'sc7')+'">'+n.score+'</b><span class="atk l'+(n.lvl||3)+'">'+esc(n.atk)+'</span><span class="nvc">'+esc(n.cve)+'</span>'+(n.watch?'<span class="tg tgW">'+esc(n.watch)+'</span>':'')+'<span class="nvd2">'+(n.ts?pad(dd.getMonth()+1)+'/'+pad(dd.getDate())+' '+pad(dd.getHours())+':'+pad(dd.getMinutes())+' 공개':'')+'</span></div><div class="nv2">'+esc(n.cat)+' · '+esc(n.eff)+(n.prod?' · '+esc(n.prod):'')+'</div>')},
+  return A('nv',NVD+n.cve,'<div class="nv1"><b class="'+(n.score>=9?'sc9':'sc7')+'">'+n.score+'</b><span class="atk l'+(n.lvl||3)+'">'+esc(n.atk)+'</span><span class="nvc">'+esc(n.cve)+'</span><span class="nvd2">'+(n.ts?pad(dd.getMonth()+1)+'/'+pad(dd.getDate())+' '+pad(dd.getHours())+':'+pad(dd.getMinutes())+' 공개':'')+'</span></div><div class="nv2">'+esc(n.cat)+' · '+esc(n.eff)+(n.prod?' · '+esc(n.prod):'')+'</div>')},
  psirt:function(p){return A('mini',p.link,'<span class="atk l'+(p.lvl||3)+'">'+esc(p.atk)+'</span>'+(p.sev?'<span class="atk '+(p.sev=='치명'||p.sev=='높음'?'l1':'l3')+'">'+esc(p.sev)+'</span>':'')+'<span style="font-size:18px;color:#C7D6EA">'+esc(p.eff)+'</span><div style="font-size:15px;line-height:20px;color:#7C93B2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(p.title)+' · '+ago(p.ts)+'</div>')},
  kisa:function(k){return A('mini',k.link,'<div class="kt">'+esc(k.title)+'</div><div class="ks">'+(k.date?esc(k.date)+' · ':'')+'KISA 보안공지</div>')},
  events:evHtml
@@ -1315,7 +1508,7 @@ function bindSwipe(id,fn){
   var dx=e.clientX-sx,dy=e.clientY-sy;
   if(Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5){SUPPRESS=Date.now()+400;fn(dx<0?1:-1)}});
  el.addEventListener('click',function(e){if(Date.now()<SUPPRESS){e.preventDefault();e.stopPropagation()}},true)}
-['news','kev','nvd','psirt','kisa','events'].forEach(function(n){
+['news','impact','nvd','psirt','kisa','events'].forEach(function(n){
  bindSwipe(n,function(d){nav(n,d)});
  if(AUTO[n]>0)setInterval(function(){nav(n,1)},AUTO[n]*1000)});
 bindSwipe('wx',wxnav);
@@ -1334,8 +1527,8 @@ function renderStatus(st){
  var lv={'안정':0,'주의':1,'경계':2}[st.level];if(lv==null)lv=0;
  $('chip').className='chip lv'+lv;
  $('chip').innerHTML='위협 수준<b>'+esc(st.level||'-')+'</b><small>자체 산정</small>';
- countTo($('c1'),st.new2);countTo($('c2'),st.crit);countTo($('c4'),st.watch);countTo($('c3'),st.ours7);
- $('c3id').textContent=(st.ours7_ids||[]).join(', ')}
+ countTo($('c1'),st.new2);countTo($('c2'),st.crit2);countTo($('c3'),st.imp7);
+ $('c3id').textContent=(st.imp_ids||[]).join(', ')}
 
 /* ---------- 하단 티커 ---------- */
 var TK_LAST='';
@@ -1349,11 +1542,11 @@ function setTicker(html){
  var bw=tk.offsetWidth/2;
  tk.style.animation='tkscroll '+Math.max(20,Math.round(bw/70))+'s linear infinite'}
 function buildTicker(d){
- var u=[],nw=(d.news||[]).slice(0,8),kv=(d.kev||[]).slice(0,5),ks=(d.kisa||[]).slice(0,3),ts=todayStr(),i;
+ var u=[],nw=(d.news||[]).slice(0,8),im=(d.impact||[]).slice(0,5),ks=(d.kisa||[]).slice(0,3),ts=todayStr(),i;
  var ev=(d.events||[]).filter(function(e){return (e.kind=='event'||e.kind=='bexco')&&e.end>=ts}).slice(0,2);
  for(i=0;i<nw.length;i++){
   u.push('<span class="ti"><b class="tg2 tgN">뉴스</b>'+esc(nw[i].title)+'</span>');
-  if(kv[i])u.push('<span class="ti"><b class="tg2 tgC">CVE</b>'+esc(kv[i].cve)+' '+esc(kv[i].atk)+' · '+esc(kv[i].vendor)+' '+esc(kv[i].product)+'</span>');
+  if(im[i])u.push('<span class="ti"><b class="tg2 tgC">영향</b>'+esc(im[i].cve||im[i].label)+' '+esc(im[i].atk)+' · '+esc(im[i].title)+'</span>');
   if(ks[i])u.push('<span class="ti"><b class="tg2 tgK">보안공지</b>'+esc(ks[i].title)+'</span>')}
  for(i=0;i<ev.length;i++)u.push('<span class="ti"><b class="tg2 tgE">행사</b>'+md(ev[i].date)+' '+esc(ev[i].title)+'</span>');
  if(!u.length)u.push('<span class="ti">데이터를 불러오는 중입니다</span>');
@@ -1362,14 +1555,14 @@ function buildTicker(d){
 function render(d){
  safe(function(){renderWx(d.weather)});
  LIST.news=(d.news||[]).slice(0,12);
- LIST.kev=(d.kev||[]).slice(0,8);
+ LIST.impact=(d.impact||[]).slice(0,15);
  LIST.nvd=(d.nvd||[]).slice(0,20);
  LIST.psirt=(d.psirt||[]).slice(0,6);
  LIST.kisa=(d.kisa||[]).slice(0,12);
  LIST.events=d.events||[];
  var lg=(d.ev_log||[]).join(' · ');
  EMPTY.events='<div class="empty">표시할 국내 보안 행사가 없습니다.<br><span style="font-size:15px;color:#7C93B2">수집 결과: '+esc(lg||'기록 없음')+'</span></div>';
- ['news','kev','nvd','psirt','kisa','events'].forEach(function(n){safe(function(){paint(n)})});
+ ['news','impact','nvd','psirt','kisa','events'].forEach(function(n){safe(function(){paint(n)})});
  safe(function(){renderStatus(d.stats)});
  safe(function(){buildTicker(d)});
  tick()}
