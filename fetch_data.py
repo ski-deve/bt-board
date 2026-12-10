@@ -346,9 +346,19 @@ RELATED = [
     ("OpenSSH", r"(?<![\w-])openssh(?![\w-])", "넷앤드 PSM"),
     ("원격접속", r"remote desktop services|remote desktop protocol|(?<![\w-])rdp(?![\w-])|teamviewer|anydesk",
      "넷앤드 PSM"),
-    ("방화벽·VPN", r"fortios|fortigate|fortiproxy|fortiweb|pan-os|globalprotect|palo alto|ivanti connect|"
-                 r"pulse secure|sonicwall|netscaler|citrix gateway|big-ip|check point|sophos firewall|"
-                 r"watchguard|juniper|barracuda", "AXGATE·Cisco FirePower"),
+    # 타사 방화벽·VPN: 우리 제품(AXGATE·FirePower)은 영향 없음. 해당 장비 고객에게 전환·보완을 제안할 대상
+    ("FortiGate", r"fortios|fortigate|fortiproxy|fortiweb|fortimanager|fortianalyzer|fortinet",
+     "AXGATE·FirePower 전환 제안"),
+    ("Palo Alto", r"pan-os|globalprotect|palo alto", "AXGATE·FirePower 전환 제안"),
+    ("Ivanti", r"ivanti connect|pulse secure", "AXGATE·FirePower 전환 제안"),
+    ("SonicWall", r"sonicwall", "AXGATE·FirePower 전환 제안"),
+    ("Citrix", r"netscaler|citrix gateway", "AXGATE·FirePower 전환 제안"),
+    ("F5 BIG-IP", r"big-ip", "AXGATE·FirePower 전환 제안"),
+    ("Check Point", r"check point", "AXGATE·FirePower 전환 제안"),
+    ("Sophos", r"sophos firewall", "AXGATE·FirePower 전환 제안"),
+    ("WatchGuard", r"watchguard", "AXGATE·FirePower 전환 제안"),
+    ("Juniper", r"juniper", "AXGATE·FirePower 전환 제안"),
+    ("Barracuda", r"barracuda", "AXGATE·FirePower 전환 제안"),
     ("메일", r"microsoft exchange|(?<![\w-])zimbra(?![\w-])|roundcube|(?<![\w-])exim(?![\w-])|postfix",
      "Cisco ESA"),
 ]
@@ -1547,7 +1557,7 @@ function impHtml(v){
  else if(v.score)right='<div style="text-align:right"><span class="scb '+(v.score>=9?'sc9':'sc7')+'">'+v.score+'</span></div>';
  else if(v.sev)right='<div style="text-align:right"><span class="atk '+(v.sev=='치명'||v.sev=='높음'?'l1':'l3')+'" style="margin:0">'+esc(v.sev)+'</span></div>';
  else right='<div class="due" style="color:#7C93B2">'+dd+'</div>';
- return A('kev',url,left+'<div><div class="a">'+chip+(v.ransom?'<span class="tag rw">랜섬웨어</span>':'')+'<span class="atk l'+(v.lvl||3)+'">'+esc(v.atk)+'</span>'+esc(v.title)+'</div><div class="b">'+esc(dd)+' · '+esc(v.eff)+' <span class="sol">→ '+esc(v.sol)+'</span></div></div>'+right)}
+ return A('kev',url,left+'<div><div class="a">'+chip+(v.ransom?'<span class="tag rw">랜섬웨어</span>':'')+'<span class="atk l'+(v.lvl||3)+'">'+esc(v.atk)+'</span>'+esc(v.title)+'</div><div class="b">'+esc(dd)+' · '+esc(v.eff)+' <span class="sol">'+(v.tag=='솔루션'?'→ ':'· 대응 제안: ')+esc(v.sol)+'</span></div></div>'+right)}
 var RENDER={
  news:function(n){return A('row',n.link,'<span class="src">'+esc(n.src)+'</span><div class="t">'+esc(n.title)+'</div><span class="ago">'+ago(n.ts)+'</span>')},
  impact:impHtml,
